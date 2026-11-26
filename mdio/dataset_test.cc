@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/scoped_mock_log.h"
 #include "mdio/dataset_factory.h"
 #include "mdio/zarr/zarr.h"
 #include "tensorstore/driver/driver.h"
@@ -1826,7 +1827,7 @@ TEST_P(DatasetVersionTest, toJsonOutputPassesSchemaValidation) {
 // spec. The remaining struct limitation is cross-tool (zarr-python write
 // dialect, Issue 01) — not mdio-cpp round-trip.
 
-TEST(Dataset, toJsonRejectsHeaderVariablesLoudly) {
+TEST(Dataset, toJsonRejectsHeaderOnlyDatasetLoudly) {
   // Header variables can only be built through Dataset::Open with a
   // header-only spec; from_json() has no creation representation for them.
   const nlohmann::json metadata = {
@@ -1857,21 +1858,125 @@ TEST(Dataset, toJsonRejectsHeaderVariablesLoudly) {
   ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
   auto ds = dsRes.value();
   ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
+  ASSERT_TRUE(ds.variables.get_iterable_accessor().empty());
 
   auto jsonRes = ds.to_json();
   ASSERT_FALSE(jsonRes.status().ok());
   EXPECT_EQ(jsonRes.status().code(), absl::StatusCode::kInvalidArgument);
   EXPECT_THAT(jsonRes.status().message(),
+              testing::HasSubstr("no standard variables"));
+  EXPECT_THAT(jsonRes.status().message(),
               testing::HasSubstr("header variables"));
 }
 
-TEST(Dataset, toJsonHeaderVariableRoundTripPreservation) {
-  GTEST_SKIP()
-      << "Prerequisite-gated (api-gap-plan M1): from_json()/Construct "
-         "rejects header-variable entries because the creation schema has no "
-         "representation for them. Creation-side header variable support "
-         "must land before the round-trip can preserve them; until then "
-         "to_json() fails loudly instead of silently dropping them.";
+TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
+  auto json_vars = GetToyExample();
+  auto validated = Construct(json_vars, base_path_, version_);
+  ASSERT_TRUE(validated.status().ok()) << validated.status();
+  auto [metadata, normal_specs] = validated.value();
+
+  // Two header variables prove the warning is a single aggregate, not one
+  // per header variable.
+  std::vector<nlohmann::json> specs = normal_specs;
+  specs.push_back(nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/to_json_mixed/segy_file_header"
+    },
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 4}
+      },
+      "attributes": {"textHeader": "C01 EXAMPLE"}
+    }
+  })"));
+  specs.push_back(nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/to_json_mixed/segy_trace_header"
+    },
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 4}
+      },
+      "attributes": {"traceHeader": "C02 EXAMPLE"}
+    }
+  })"));
+
+  auto dsRes =
+      mdio::Dataset::Open(metadata, specs, mdio::constants::kCreateClean)
+          .result();
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 2);
+  ASSERT_EQ(ds.variables.get_iterable_accessor().size(), 9);
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
+                       testing::AllOf(testing::HasSubstr("2 header variable"),
+                                      testing::HasSubstr("partial"))))
+      .Times(1);
+  log.StartCapturingLogs();
+
+  auto jsonRes = ds.to_json();
+  log.StopCapturingLogs();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  // Only the standard variables are serialized.
+  ASSERT_EQ(creation_json.at("variables").size(), 9);
+  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_file_header").is_null());
+  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_trace_header").is_null());
+
+  // Partial round-trip: the standard variables are preserved; the header
+  // variables are intentionally absent from the re-created dataset (the
+  // creation schema cannot represent them yet).
+  const std::string copy_path = base_path_ + "_to_json_mixed_roundtrip";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path, version_,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+
+    EXPECT_EQ(ds.variables.get_iterable_accessor(),
+              copy.variables.get_iterable_accessor());
+    EXPECT_TRUE(copy.header_variables.get_iterable_accessor().empty());
+
+    // The copy has no header variables, so its serialization reproduces the
+    // partial output of the original exactly.
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  // The copy is destroyed here so the kvstore releases its files before the
+  // directory cleanup (NFS silly-rename otherwise keeps them busy).
+  std::filesystem::remove_all(copy_path);
+}
+
+TEST_P(DatasetVersionTest, toJsonWithoutHeaderVariablesEmitsNoWarning) {
+  auto json_vars = GetToyExample();
+  auto datasetRes = mdio::Dataset::from_json(json_vars, base_path_, version_,
+                                             mdio::constants::kCreateClean);
+  ASSERT_TRUE(datasetRes.status().ok()) << datasetRes.status();
+  auto ds = datasetRes.value();
+  ASSERT_TRUE(ds.header_variables.get_iterable_accessor().empty());
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_, testing::_))
+      .Times(0);
+  log.StartCapturingLogs();
+
+  auto jsonRes = ds.to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
 }
 
 }  // namespace

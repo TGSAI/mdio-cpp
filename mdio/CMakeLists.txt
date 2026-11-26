@@ -49,6 +49,12 @@ target_include_directories(mdio INTERFACE
 )
 
 # Link dependencies
+# Note: dataset.h emits ABSL_LOG(WARNING) from to_json() on partial output.
+# The INTERFACE target intentionally declares no absl::log link: the exported
+# mdioTargets set cannot reference absl targets (they are not in any export
+# set), and installed consumers already receive Abseil through their
+# tensorstore dependency. Targets that compile mdio headers and link its
+# symbols must add absl::log themselves (see dataset_test below).
 target_link_libraries(mdio INTERFACE
   EXT_TENSORSTORE::tensorstore
   nlohmann_json_schema_validator::nlohmann_json_schema_validator
@@ -307,6 +313,8 @@ mdio_cc_test(
     tensorstore::index_space_index_transform
     tensorstore::util_status_testutil
     nlohmann_json_schema_validator
+    absl::log
+    absl::scoped_mock_log
 )
 
 mdio_cc_test(

@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "mdio/dataset_factory.h"
 #include "mdio/header_variable.h"
 #include "mdio/variable.h"
@@ -1401,6 +1402,36 @@ class Dataset {
   const nlohmann::json& getMetadata() const { return metadata; }
 
   /**
+   * @brief Applies the header variable policy for to_json().
+   * @details A dataset holding only header variables has nothing to
+   * serialize, so the error makes the gap loud instead of returning an
+   * empty partial JSON. A mixed dataset serializes only its standard
+   * variables, so a single aggregate warning states how many header
+   * variables the partial output omits (never one warning per header).
+   * @param header_keys Names of the dataset's header variables.
+   * @return OkStatus when serialization may proceed, or an error.
+   */
+  absl::Status CheckHeaderVariablesForToJson(
+      const std::vector<std::string>& header_keys) const {
+    if (header_keys.empty()) {
+      return absl::OkStatus();
+    }
+    if (variables.get_iterable_accessor().empty()) {
+      return absl::InvalidArgumentError(
+          "to_json() found no standard variables to serialize: the dataset "
+          "contains only header variables and the creation schema consumed "
+          "by from_json() has no representation for them, so the output "
+          "could not preserve anything. Creation-side header variable "
+          "support is a prerequisite.");
+    }
+    ABSL_LOG(WARNING)
+        << "to_json() excluded " << header_keys.size()
+        << " header variable(s): the creation schema consumed by from_json() "
+           "has no representation for them, so the output is partial.";
+    return absl::OkStatus();
+  }
+
+  /**
    * @brief Serializes the Dataset into the creation JSON consumed by
    * from_json().
    * @details \b Usage
@@ -1416,21 +1447,25 @@ class Dataset {
    * validated against the dataset creation schema before being returned, so
    * a successful result can be fed back to from_json().
    *
-   * Datasets with header variables are rejected: the creation schema has no
-   * representation for them, so serializing them would produce a JSON that
-   * silently drops them when re-created.
+   * Only standard variables are serialized. Metadata-only header variables
+   * have no creation-schema representation: a dataset mixing standard and
+   * header variables serializes the standard variables and emits exactly one
+   * ABSL_LOG(WARNING) stating how many header variables were excluded, so
+   * the output is partial and re-creating from it drops the headers. A
+   * dataset with header variables but no standard variables fails with an
+   * absl::InvalidArgumentError, because there is nothing to serialize and
+   * from_json() could not preserve anything. Full header variable round-trip
+   * support waits on creation-side header variable support.
    * @param defaults Whether to include default values in the underlying
    * spec serialization.
    * @return The creation JSON on success, or an error.
    */
   Result<nlohmann::json> to_json(
       IncludeDefaults defaults = IncludeDefaults{}) const {
-    if (!header_variables.get_iterable_accessor().empty()) {
-      return absl::InvalidArgumentError(
-          "to_json() does not support datasets with header variables: the "
-          "creation schema consumed by from_json() has no representation for "
-          "them, so the round-trip would silently drop them. Creation-side "
-          "header variable support is a prerequisite.");
+    absl::Status header_status =
+        CheckHeaderVariablesForToJson(header_variables.get_iterable_accessor());
+    if (!header_status.ok()) {
+      return header_status;
     }
 
     nlohmann::json out;
