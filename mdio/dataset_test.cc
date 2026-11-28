@@ -1876,40 +1876,75 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
   auto [metadata, normal_specs] = validated.value();
 
   // Two header variables prove the warning is a single aggregate, not one
-  // per header variable.
+  // per header variable. The specs must be shaped for the parametrized zarr
+  // version: V2 consolidated metadata writes "_mdio_zarray" verbatim, while
+  // V3 persists the child zarr.json from "_mdio_array_metadata".
   std::vector<nlohmann::json> specs = normal_specs;
-  specs.push_back(nlohmann::json::parse(R"({
-    "_mdio_header_only": true,
-    "driver": "zarr3",
-    "kvstore": {
-      "driver": "file",
-      "path": "zarrs/to_json_mixed/segy_file_header"
-    },
-    "_mdio_array_metadata": {
-      "shape": [],
-      "data_type": {
-        "name": "fixed_length_utf32",
-        "configuration": {"length_bytes": 4}
+  if (version_ == mdio::zarr::ZarrVersion::kV2) {
+    specs.push_back(nlohmann::json::parse(R"({
+      "_mdio_header_only": true,
+      "driver": "zarr",
+      "kvstore": {
+        "driver": "file",
+        "path": "zarrs/to_json_mixed/segy_file_header"
       },
-      "attributes": {"textHeader": "C01 EXAMPLE"}
-    }
-  })"));
-  specs.push_back(nlohmann::json::parse(R"({
-    "_mdio_header_only": true,
-    "driver": "zarr3",
-    "kvstore": {
-      "driver": "file",
-      "path": "zarrs/to_json_mixed/segy_trace_header"
-    },
-    "_mdio_array_metadata": {
-      "shape": [],
-      "data_type": {
-        "name": "fixed_length_utf32",
-        "configuration": {"length_bytes": 4}
+      "_mdio_zarray": {
+        "shape": [],
+        "dtype": "<U40"
       },
-      "attributes": {"traceHeader": "C02 EXAMPLE"}
-    }
-  })"));
+      "_mdio_zattrs": {
+        "textHeader": "C01 EXAMPLE"
+      }
+    })"));
+    specs.push_back(nlohmann::json::parse(R"({
+      "_mdio_header_only": true,
+      "driver": "zarr",
+      "kvstore": {
+        "driver": "file",
+        "path": "zarrs/to_json_mixed/segy_trace_header"
+      },
+      "_mdio_zarray": {
+        "shape": [],
+        "dtype": "<U40"
+      },
+      "_mdio_zattrs": {
+        "traceHeader": "C02 EXAMPLE"
+      }
+    })"));
+  } else {
+    specs.push_back(nlohmann::json::parse(R"({
+      "_mdio_header_only": true,
+      "driver": "zarr3",
+      "kvstore": {
+        "driver": "file",
+        "path": "zarrs/to_json_mixed/segy_file_header"
+      },
+      "_mdio_array_metadata": {
+        "shape": [],
+        "data_type": {
+          "name": "fixed_length_utf32",
+          "configuration": {"length_bytes": 4}
+        },
+        "attributes": {"textHeader": "C01 EXAMPLE"}
+      }
+    })"));
+    specs.push_back(nlohmann::json::parse(R"({
+      "_mdio_header_only": true,
+      "driver": "zarr3",
+      "kvstore": {
+        "driver": "file",
+        "path": "zarrs/to_json_mixed/segy_trace_header"
+      },
+      "_mdio_array_metadata": {
+        "shape": [],
+        "data_type": {
+          "name": "fixed_length_utf32",
+          "configuration": {"length_bytes": 4}
+        },
+        "attributes": {"traceHeader": "C02 EXAMPLE"}
+      }
+    })"));
+  }
 
   auto dsRes =
       mdio::Dataset::Open(metadata, specs, mdio::constants::kCreateClean)
