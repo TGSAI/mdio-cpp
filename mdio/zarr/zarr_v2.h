@@ -274,6 +274,7 @@ inline Future<void> WriteConsolidatedMetadata(
     std::string zattrs_key = var_name + "/.zattrs";
 
     if (json.contains("_mdio_header_only") &&
+        json["_mdio_header_only"].is_boolean() &&
         json["_mdio_header_only"].get<bool>()) {
       MDIO_ASSIGN_OR_RETURN(zmetadata["metadata"][zarray_key],
                             BuildHeaderOnlyZarray(json, var_name));

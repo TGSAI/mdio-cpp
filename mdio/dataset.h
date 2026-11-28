@@ -32,7 +32,6 @@
 #include <utility>
 #include <vector>
 
-#include "absl/log/log.h"
 #include "mdio/dataset_factory.h"
 #include "mdio/header_variable.h"
 #include "mdio/variable.h"
@@ -982,6 +981,17 @@ class Dataset {
         if (!header_var.ok()) {
           return header_var.status();
         }
+        // HeaderVariableCollection::add overwrites silently, so two specs
+        // deriving the same name (kvstore path last component) would drop all
+        // but the last one without a trace. Fail loudly instead; Construct
+        // already guards the creation-JSON path, this covers Open called
+        // directly with user-supplied specs.
+        if (header_collection.contains_key(header_var->get_variable_name())) {
+          return absl::InvalidArgumentError(
+              "Duplicate header variable name '" +
+              header_var->get_variable_name() +
+              "': header variable specs must have unique names.");
+        }
         header_collection.add(header_var->get_variable_name(),
                               header_var.value());
       } else {
@@ -1335,8 +1345,45 @@ class Dataset {
       json_vars.emplace_back(json);
     }
 
+    // Version detection mirrors write_zmetadata's rule (the first spec's
+    // driver); a header-only dataset falls back to the first header's own
+    // version.
+    const bool v3_commit =
+        !json_vars.empty()
+            ? zarr::GetVersionFromSpec(json_vars.front()) ==
+                  zarr::ZarrVersion::kV3
+            : (!header_keys.empty() &&
+               header_variables.at(header_keys.front())
+                       .value()
+                       .zarr_version() == zarr::ZarrVersion::kV3);
+    const std::unordered_set<std::string> modified_header_names(
+        modifiedHeaderVariables.begin(), modifiedHeaderVariables.end());
+
     for (const auto& key : header_keys) {
+      // V3 single-writer rule: zarr::v3::WriteMetadata (inside
+      // write_zmetadata below) rewrites EVERY header child zarr.json from
+      // these commit specs, while PublishMetadata further down
+      // read-modify-writes the same files for modified headers -- two
+      // unsynchronized writers for one key whose final "attributes" content
+      // depended on completion order. Excluding the modified headers here
+      // leaves exactly one writer per modified child (PublishMetadata, whose
+      // BuildPublishAttrs output is the current truth). V2 keeps every
+      // header: the consolidated .zmetadata entries must carry the current
+      // attributes, and .zmetadata/.zattrs are distinct files there.
+      if (v3_commit && modified_header_names.count(key) > 0) {
+        continue;
+      }
       json_vars.emplace_back(header_variables.at(key).value().ToCommitJson());
+    }
+    if (json_vars.empty() && !header_keys.empty()) {
+      // Fallback for a header-only dataset whose every header is modified:
+      // an empty spec vector would no-op write_zmetadata and skip the root
+      // metadata rewrite, so restore the full vector. Both writers now
+      // persist the same data (long_name/_ARRAY_DIMENSIONS included), so the
+      // residual ordering nondeterminism is benign.
+      for (const auto& key : header_keys) {
+        json_vars.emplace_back(header_variables.at(key).value().ToCommitJson());
+      }
     }
 
     // Now let's get the .zmetadata going.

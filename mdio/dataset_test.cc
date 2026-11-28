@@ -1916,6 +1916,95 @@ TEST(Dataset, toJsonHeaderOnlyDatasetRoundTrips) {
   std::filesystem::remove_all("zarrs/to_json_header_only");
 }
 
+TEST(Dataset, toJsonHeaderOnlyDatasetRoundTripsV2) {
+  // V2 counterpart of toJsonHeaderOnlyDatasetRoundTrips: a header-only
+  // dataset created from the V2 spec form must round-trip through the
+  // creation JSON with the consolidated .zmetadata path.
+  const nlohmann::json metadata = {
+      {"name", "header_only_v2"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json header_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/to_json_header_only_v2/segy_file_header"
+    },
+    "_mdio_zarray": {
+      "zarr_format": 2,
+      "shape": [],
+      "chunks": [],
+      "dtype": "<U40",
+      "compressor": null,
+      "fill_value": null,
+      "order": "C",
+      "filters": null,
+      "dimension_separator": "/"
+    },
+    "_mdio_zattrs": {
+      "textHeader": "C01 EXAMPLE"
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/to_json_header_only_v2");
+  auto dsRes = mdio::Dataset::Open(metadata, {header_spec},
+                                   mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
+  ASSERT_TRUE(ds.variables.get_iterable_accessor().empty());
+
+  auto jsonRes = ds.to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  EXPECT_EQ(creation_json.at("variables"), nlohmann::json::array());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 1);
+  const nlohmann::json& entry = creation_json.at("headerVariables").at(0);
+  EXPECT_EQ(entry.at("name"), "segy_file_header");
+  // "<U40" serializes to the "U40" creation form.
+  EXPECT_EQ(entry.at("dataType"), "U40");
+  EXPECT_EQ(entry.at("dimensions"), nlohmann::json::array());
+  EXPECT_FALSE(entry.contains("longName"));
+  EXPECT_EQ(entry.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+
+  const std::string copy_path = "zarrs/to_json_header_only_v2_roundtrip";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV2,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+    EXPECT_TRUE(copy.variables.get_iterable_accessor().empty());
+    ASSERT_EQ(copy.header_variables.get_iterable_accessor().size(), 1);
+    auto copied_header = copy.header_variables.at("segy_file_header");
+    ASSERT_TRUE(copied_header.status().ok()) << copied_header.status();
+    EXPECT_EQ(copied_header.value().get_dtype_name(), "<U40");
+
+    // The re-created store carries the verbatim V2 .zarray and the attrs.
+    std::ifstream in(copy_path + "/.zmetadata");
+    ASSERT_TRUE(in.good());
+    nlohmann::json zmetadata;
+    in >> zmetadata;
+    EXPECT_EQ(
+        zmetadata.at("metadata").at("segy_file_header/.zarray").at("dtype"),
+        "<U40");
+    EXPECT_EQ(zmetadata.at("metadata").at("segy_file_header/.zattrs"),
+              nlohmann::json({{"textHeader", "C01 EXAMPLE"}}));
+
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  // The copy is destroyed here so the kvstore releases its files before the
+  // directory cleanup (NFS silly-rename otherwise keeps them busy).
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all("zarrs/to_json_header_only_v2");
+}
+
 TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsHeaderVariables) {
   auto json_vars = GetToyExample();
   auto validated = Construct(json_vars, base_path_, version_);

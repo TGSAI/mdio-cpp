@@ -365,6 +365,119 @@ TEST_P(DatasetMetadataOnlyOpenTest,
   std::filesystem::remove_all(copy_path);
 }
 
+TEST_P(DatasetMetadataOnlyOpenTest, CommitPreservesLongNameAndLayoutKeys) {
+  // Python-written stores carry long_name inside the header attributes (V2
+  // .zattrs; the V3 zarr.json "attributes" member). PublishMetadata replaces
+  // the whole persisted attributes object, so a commit on an edited header
+  // used to drop long_name. After the fix the persisted attrs must carry it,
+  // and for V3 each modified child zarr.json must have exactly one writer
+  // (deterministic final content).
+  auto schema = SimpleSchema();
+  auto created = mdio::Dataset::from_json(schema, base_path_, version_,
+                                          mdio::constants::kCreateClean);
+  ASSERT_TRUE(created.status().ok()) << created.status();
+
+  const std::string long_name_value = "SEG-Y file header";
+  if (version_ == mdio::zarr::ZarrVersion::kV3) {
+    nlohmann::json zarr_json = {
+        {"zarr_format", 3},
+        {"node_type", "array"},
+        {"shape", {4, 4}},
+        {"data_type",
+         {{"name", "fixed_length_utf32"},
+          {"configuration", {{"length_bytes", 64}}}}},
+        {"chunk_grid",
+         {{"name", "regular"}, {"configuration", {{"chunk_shape", {4, 4}}}}}},
+        {"chunk_key_encoding",
+         {{"name", "default"}, {"configuration", {{"separator", "/"}}}}},
+        {"fill_value", nullptr},
+        {"codecs", nlohmann::json::array({{{"name", "bytes"}}})},
+        {"dimension_names", {"inline", "crossline"}},
+        {"attributes",
+         {{"textHeader", "C01 EXAMPLE"}, {"long_name", long_name_value}}}};
+    WriteJsonFile(base_path_ + "/" + kHeaderName + "/zarr.json", zarr_json);
+  } else {
+    nlohmann::json zarray = {{"zarr_format", 2},
+                             {"shape", {4, 4}},
+                             {"chunks", {4, 4}},
+                             {"dtype", "<U16"},
+                             {"compressor", nullptr},
+                             {"fill_value", ""},
+                             {"order", "C"},
+                             {"filters", nullptr},
+                             {"dimension_separator", "/"}};
+    const std::string zmetadata_path = base_path_ + "/.zmetadata";
+    nlohmann::json zmetadata;
+    {
+      std::ifstream in(zmetadata_path);
+      in >> zmetadata;
+    }
+    zmetadata.at("metadata")[std::string(kHeaderName) + "/.zarray"] = zarray;
+    zmetadata.at("metadata")[std::string(kHeaderName) + "/.zattrs"] = {
+        {"textHeader", "C01 EXAMPLE"},
+        {"long_name", long_name_value},
+        {"_ARRAY_DIMENSIONS", {"inline", "crossline"}}};
+    WriteJsonFile(zmetadata_path, zmetadata);
+  }
+
+  auto opened = mdio::Dataset::Open(base_path_, mdio::constants::kOpen);
+  ASSERT_TRUE(opened.status().ok()) << opened.status();
+  auto dataset = opened.value();
+  auto header = dataset.get_header_variable(kHeaderName);
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  ASSERT_EQ(header.value().rank(), 2);
+  EXPECT_EQ(header.value().get_long_name(), long_name_value);
+
+  nlohmann::json updated = header.value().GetAttributes();
+  updated["attributes"]["testMarker"] = "cpp-mdio";
+  ASSERT_TRUE(header.value().UpdateAttributes(updated).ok());
+  auto commit = dataset.CommitMetadata();
+  ASSERT_TRUE(commit.status().ok()) << commit.status();
+
+  if (version_ == mdio::zarr::ZarrVersion::kV3) {
+    // Single-writer proof: the persisted attributes are deterministic. Writer
+    // A (commit specs) injected dimension_names into the attributes object;
+    // the surviving PublishMetadata output must not.
+    std::ifstream in(base_path_ + "/" + kHeaderName + "/zarr.json");
+    ASSERT_TRUE(in.good());
+    nlohmann::json zarr_json;
+    in >> zarr_json;
+    EXPECT_EQ(zarr_json.at("attributes"),
+              nlohmann::json({{"textHeader", "C01 EXAMPLE"},
+                              {"testMarker", "cpp-mdio"},
+                              {"long_name", long_name_value}}));
+    EXPECT_EQ(zarr_json.at("dimension_names"),
+              nlohmann::json({"inline", "crossline"}));
+  } else {
+    std::ifstream in(base_path_ + "/" + kHeaderName + "/.zattrs");
+    ASSERT_TRUE(in.good());
+    nlohmann::json zattrs;
+    in >> zattrs;
+    EXPECT_EQ(zattrs,
+              nlohmann::json({{"textHeader", "C01 EXAMPLE"},
+                              {"testMarker", "cpp-mdio"},
+                              {"long_name", long_name_value},
+                              {"_ARRAY_DIMENSIONS", {"inline", "crossline"}}}));
+    // The consolidated entry carries the long name too.
+    std::ifstream zmetadata_in(base_path_ + "/.zmetadata");
+    ASSERT_TRUE(zmetadata_in.good());
+    nlohmann::json zmetadata;
+    zmetadata_in >> zmetadata;
+    EXPECT_EQ(zmetadata.at("metadata")
+                  .at(std::string(kHeaderName) + "/.zattrs")
+                  .at("long_name"),
+              long_name_value);
+  }
+
+  auto reopened = mdio::Dataset::Open(base_path_, mdio::constants::kOpen);
+  ASSERT_TRUE(reopened.status().ok()) << reopened.status();
+  auto reopened_header = reopened.value().get_header_variable(kHeaderName);
+  ASSERT_TRUE(reopened_header.status().ok()) << reopened_header.status();
+  EXPECT_EQ(reopened_header.value().get_long_name(), long_name_value);
+  EXPECT_EQ(reopened_header.value().GetAttributes()["attributes"]["testMarker"],
+            "cpp-mdio");
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ZarrVersions, DatasetMetadataOnlyOpenTest,
     ::testing::Values(mdio::zarr::ZarrVersion::kV2,
@@ -634,9 +747,13 @@ TEST(HeaderVariableCreationJsonTest, EmitsLongNameOnlyWhenDifferentFromName) {
       mdio::internal::HeaderVariableToCreationJson(defaulted.value());
   ASSERT_TRUE(defaulted_entry.ok()) << defaulted_entry.status();
   EXPECT_FALSE(defaulted_entry->contains("longName"));
-  // metadata.attributes is always present, even when empty.
+  // The first-class longName key stays omitted when the stored long name
+  // equals the variable name (identity rule), but the attributes blob
+  // faithfully carries it: BuildPublishAttrs re-injects long_name whenever
+  // the original on-disk attributes had it, so a publish+commit can no
+  // longer strip the key from the store.
   EXPECT_EQ(defaulted_entry->at("metadata").at("attributes"),
-            nlohmann::json::object());
+            nlohmann::json({{"long_name", "segy_file_header"}}));
 }
 
 TEST(HeaderVariableCreationJsonTest, UnrepresentableDtypeFailsLoudly) {
@@ -742,6 +859,254 @@ TEST(HeaderVariableCreationJsonTest, UnregisteredDimensionLabelFailsLoudly) {
   EXPECT_THAT(result.status().message(), ::testing::HasSubstr("inline"));
   EXPECT_THAT(result.status().message(),
               ::testing::HasSubstr("not registered"));
+}
+
+TEST(HeaderDataTypeTest, GiantCreationDtypeCountsAreRejectedLoudly) {
+  // Both counts pass the creation schema pattern (^[SU][1-9][0-9]*$) and the
+  // ValidateHeaderCreationDtype re-check, so the mapping must fail with a
+  // Result error -- never an uncaught std::out_of_range and never a silent
+  // wraparound to length_bytes 0.
+  auto huge_parse = mdio::internal::HeaderDataTypeFromCreation(
+      "U99999999999999999999999", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(huge_parse.ok());
+  EXPECT_EQ(huge_parse.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // 2^62 * 4 == 2^64: the multiply previously wrapped to length_bytes 0.
+  auto multiply_overflow = mdio::internal::HeaderDataTypeFromCreation(
+      "U4611686018427387904", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(multiply_overflow.ok());
+  EXPECT_EQ(multiply_overflow.status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // The largest representable count still maps exactly.
+  auto max_representable = mdio::internal::HeaderDataTypeFromCreation(
+      "U4611686018427387903", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_TRUE(max_representable.ok()) << max_representable.status();
+  EXPECT_EQ(max_representable.value(),
+            nlohmann::json({{"name", "fixed_length_utf32"},
+                            {"configuration",
+                             {{"length_bytes", 18446744073709551612ULL}}}}));
+}
+
+TEST(HeaderDataTypeTest, V2GiantCountsKeepTheSupportedTable) {
+  // V2 has no multiply: the typestring is carried verbatim (U1..U<n> table
+  // preserved); only the V3 length_bytes computation can overflow.
+  auto giant = mdio::internal::HeaderDataTypeFromCreation(
+      "U99999999999999999999999", mdio::zarr::ZarrVersion::kV2);
+  ASSERT_TRUE(giant.ok()) << giant.status();
+  EXPECT_EQ(giant.value(), nlohmann::json("<U99999999999999999999999"));
+}
+
+TEST(HeaderVariableCreationJsonTest,
+     GiantDtypeCountsFailConstructWithoutThrowing) {
+  const std::string path = "zarrs/header_creation_overflow";
+  auto wrap_spec = CreationSpecWithCoordinates();
+  wrap_spec["headerVariables"] =
+      nlohmann::json::array({{{"name", "segy_file_header"},
+                              {"dataType", "U4611686018427387904"},
+                              {"dimensions", nlohmann::json::array()}}});
+  auto wrap_result = Construct(wrap_spec, path, mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(wrap_result.status().ok());
+  EXPECT_EQ(wrap_result.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(wrap_result.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+  EXPECT_THAT(wrap_result.status().message(),
+              ::testing::HasSubstr("4611686018427387904"));
+
+  auto parse_spec = CreationSpecWithCoordinates();
+  parse_spec["headerVariables"] =
+      nlohmann::json::array({{{"name", "segy_file_header"},
+                              {"dataType", "U99999999999999999999999"},
+                              {"dimensions", nlohmann::json::array()}}});
+  auto parse_result = Construct(parse_spec, path, mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(parse_result.status().ok());
+  EXPECT_EQ(parse_result.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST(HeaderVariableCreationJsonTest, UnlabeledShapedHeaderFailsLoudly) {
+  // A shaped header without dimension labels serializes today into an entry
+  // the reader rejects (unknown label "") or, worse, a lower-rank entry.
+  // to_json must fail loudly instead of emitting it.
+  auto v2_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr",
+    "kvstore": {"driver": "file", "path": "/tmp/dataset/trace_header"},
+    "_mdio_zarray": {"shape": [4, 4], "dtype": "<U16"},
+    "_mdio_zattrs": {"traceHeader": "C02 EXAMPLE"}
+  })");
+  auto v2_header = mdio::HeaderVariable<>::FromSpec(v2_spec);
+  ASSERT_TRUE(v2_header.ok()) << v2_header.status();
+  ASSERT_EQ(v2_header.value().rank(), 2);
+  auto v2_entry =
+      mdio::internal::HeaderVariableToCreationJson(v2_header.value());
+  ASSERT_FALSE(v2_entry.ok());
+  EXPECT_EQ(v2_entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(v2_entry.status().message(),
+              ::testing::HasSubstr("trace_header"));
+
+  auto v3_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/dataset/trace_header"},
+    "_mdio_array_metadata": {
+      "shape": [4, 8],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 64}
+      },
+      "attributes": {"traceHeader": "C02 EXAMPLE"}
+    }
+  })");
+  auto v3_header = mdio::HeaderVariable<>::FromSpec(v3_spec);
+  ASSERT_TRUE(v3_header.ok()) << v3_header.status();
+  ASSERT_EQ(v3_header.value().rank(), 2);
+  auto v3_entry =
+      mdio::internal::HeaderVariableToCreationJson(v3_header.value());
+  ASSERT_FALSE(v3_entry.ok());
+  EXPECT_EQ(v3_entry.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // Scalar headers keep serializing with the empty label list.
+  auto scalar_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/dataset/segy_file_header"},
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 4}
+      },
+      "attributes": {}
+    }
+  })");
+  auto scalar_header = mdio::HeaderVariable<>::FromSpec(scalar_spec);
+  ASSERT_TRUE(scalar_header.ok()) << scalar_header.status();
+  auto scalar_entry =
+      mdio::internal::HeaderVariableToCreationJson(scalar_header.value());
+  ASSERT_TRUE(scalar_entry.ok()) << scalar_entry.status();
+  EXPECT_EQ(scalar_entry->at("dimensions"), nlohmann::json::array());
+}
+
+TEST(HeaderVariableTest, FromSpecRejectsCorruptMetadata) {
+  // Every case below used to reach a nlohmann get<>() that throws on type
+  // mismatch; each must now come back as an InvalidArgumentError.
+  auto expect_invalid = [](const char* label, const nlohmann::json& spec) {
+    auto result = mdio::HeaderVariable<>::FromSpec(spec);
+    ASSERT_FALSE(result.ok()) << label;
+    EXPECT_EQ(result.status().code(), absl::StatusCode::kInvalidArgument)
+        << label << ": " << result.status().message();
+  };
+
+  // V2 attrs blob with a non-object type.
+  expect_invalid("v2_zattrs_string", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_zarray": {"shape": [], "dtype": "<U1"},
+    "_mdio_zattrs": "corrupt"
+  })"));
+  // V2 zarray blob with a non-object type.
+  expect_invalid("v2_zarray_string", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_zarray": "corrupt",
+    "_mdio_zattrs": {}
+  })"));
+  // V3 array metadata with a non-object type.
+  expect_invalid("v3_array_metadata_string", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": "corrupt"
+  })"));
+  // V3 attributes member with a non-object type.
+  expect_invalid("v3_attributes_string", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": {
+      "shape": [], "attributes": "corrupt"
+    }
+  })"));
+  // Non-string kvstore path.
+  expect_invalid("kvstore_path_number", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": 42},
+    "_mdio_array_metadata": {"shape": []}
+  })"));
+  // Non-string driver.
+  expect_invalid("driver_number", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": 3,
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": {"shape": []}
+  })"));
+  // Non-integer shape entry.
+  expect_invalid("shape_string_entry", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": {"shape": [4, "8"]}
+  })"));
+  // Non-string dimension label (V3 top-level dimension_names).
+  expect_invalid("dimension_names_number_entry", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": {
+      "shape": [4], "dimension_names": [7]
+    }
+  })"));
+  // Non-string _ARRAY_DIMENSIONS entry (V2 attrs).
+  expect_invalid("array_dimensions_number_entry", nlohmann::json::parse(R"({
+    "_mdio_header_only": true, "driver": "zarr",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_zarray": {"shape": [4], "dtype": "<U16"},
+    "_mdio_zattrs": {"_ARRAY_DIMENSIONS": [7]}
+  })"));
+  // Non-boolean header flag: not a header spec, rejected without throwing.
+  expect_invalid("header_flag_string", nlohmann::json::parse(R"({
+    "_mdio_header_only": "true", "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/d/h"},
+    "_mdio_array_metadata": {"shape": []}
+  })"));
+}
+
+TEST(DatasetOpenSpecTest, OpenRejectsDuplicateHeaderNames) {
+  // Dataset::Open is public and accepts arbitrary spec vectors; two header
+  // specs deriving the same name (kvstore path last component) must fail
+  // loudly instead of silently overwriting the first.
+  const nlohmann::json metadata = {
+      {"name", "duplicate_headers"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json first = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/dup/a/hdr"},
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 4}
+      },
+      "attributes": {"textHeader": "FIRST"}
+    }
+  })");
+  nlohmann::json second = first;
+  second["kvstore"]["path"] = "zarrs/dup/b/hdr";
+  second["_mdio_array_metadata"]["attributes"] = {{"textHeader", "SECOND"}};
+
+  auto opened =
+      mdio::Dataset::Open(metadata, std::vector<nlohmann::json>{first, second},
+                          mdio::constants::kOpen)
+          .result();
+  ASSERT_FALSE(opened.status().ok()) << opened.status();
+  EXPECT_EQ(opened.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(opened.status().message(),
+              ::testing::HasSubstr("Duplicate header variable name 'hdr'"));
+
+  // A single spec still opens fine (no on-disk store needed for headers).
+  auto single =
+      mdio::Dataset::Open(metadata, std::vector<nlohmann::json>{first},
+                          mdio::constants::kOpen)
+          .result();
+  ASSERT_TRUE(single.status().ok()) << single.status();
+  EXPECT_TRUE(single.value().header_variables.contains_key("hdr"));
 }
 
 TEST(HeaderVariableCreationJsonTest, NameCollisionsFailLoudly) {

@@ -41,7 +41,12 @@ namespace mdio {
 namespace internal {
 
 inline bool IsHeaderOnlySpec(const ::nlohmann::json& spec) {
+  // Type-safe on purpose: foreign/corrupt metadata may carry the flag with a
+  // non-boolean value, and nlohmann's get<bool>() would throw. A malformed
+  // flag is simply not a header spec (the normal-variable path rejects it
+  // with a proper error).
   return spec.contains("_mdio_header_only") &&
+         spec["_mdio_header_only"].is_boolean() &&
          spec["_mdio_header_only"].get<bool>();
 }
 
@@ -66,12 +71,16 @@ inline Result<tensorstore::IndexDomain<>> BuildDomainFromShapeAndLabels(
   return builder.Finalize();
 }
 
-inline std::vector<std::string> ExtractDimensionLabels(
+inline Result<std::vector<std::string>> ExtractDimensionLabels(
     const ::nlohmann::json& array_metadata, const ::nlohmann::json& attrs) {
   if (array_metadata.contains("dimension_names") &&
       array_metadata["dimension_names"].is_array()) {
     std::vector<std::string> labels;
     for (const auto& dim : array_metadata["dimension_names"]) {
+      if (!dim.is_string()) {
+        return absl::InvalidArgumentError(
+            "Header variable dimension_names contains a non-string entry.");
+      }
       labels.push_back(dim.get<std::string>());
     }
     return labels;
@@ -80,6 +89,10 @@ inline std::vector<std::string> ExtractDimensionLabels(
       attrs["_ARRAY_DIMENSIONS"].is_array()) {
     std::vector<std::string> labels;
     for (const auto& dim : attrs["_ARRAY_DIMENSIONS"]) {
+      if (!dim.is_string()) {
+        return absl::InvalidArgumentError(
+            "Header variable _ARRAY_DIMENSIONS contains a non-string entry.");
+      }
       labels.push_back(dim.get<std::string>());
     }
     return labels;
@@ -88,11 +101,15 @@ inline std::vector<std::string> ExtractDimensionLabels(
       attrs["dimension_names"].is_array()) {
     std::vector<std::string> labels;
     for (const auto& dim : attrs["dimension_names"]) {
+      if (!dim.is_string()) {
+        return absl::InvalidArgumentError(
+            "Header variable dimension_names contains a non-string entry.");
+      }
       labels.push_back(dim.get<std::string>());
     }
     return labels;
   }
-  return {};
+  return std::vector<std::string>{};
 }
 
 }  // namespace internal
@@ -129,6 +146,14 @@ class HeaderVariable : public VariableBase {
       return absl::InvalidArgumentError(
           "Header variable spec is missing kvstore path.");
     }
+    if (!spec["kvstore"]["path"].is_string()) {
+      return absl::InvalidArgumentError(
+          "Header variable spec kvstore path must be a string.");
+    }
+    if (spec.contains("driver") && !spec["driver"].is_string()) {
+      return absl::InvalidArgumentError(
+          "Header variable spec driver must be a string.");
+    }
 
     const std::string variable_name = internal::VariableNameFromKvstorePath(
         spec["kvstore"]["path"].get<std::string>());
@@ -139,24 +164,36 @@ class HeaderVariable : public VariableBase {
     std::string dtype_name;
 
     if (zarr_version == zarr::ZarrVersion::kV3) {
-      if (!spec.contains("_mdio_array_metadata")) {
+      if (!spec.contains("_mdio_array_metadata") ||
+          !spec["_mdio_array_metadata"].is_object()) {
         return absl::InvalidArgumentError(
-            "V3 header variable spec is missing _mdio_array_metadata.");
+            "V3 header variable spec is missing a valid (object) "
+            "_mdio_array_metadata.");
       }
       array_metadata = spec["_mdio_array_metadata"];
       if (array_metadata.contains("attributes")) {
+        if (!array_metadata["attributes"].is_object()) {
+          return absl::InvalidArgumentError(
+              "V3 header variable _mdio_array_metadata attributes must be an "
+              "object.");
+        }
         attrs = array_metadata["attributes"];
       }
       if (array_metadata.contains("data_type")) {
         dtype_name = zarr::v3::GetDataTypeName(array_metadata["data_type"]);
       }
     } else {
-      if (!spec.contains("_mdio_zarray")) {
+      if (!spec.contains("_mdio_zarray") || !spec["_mdio_zarray"].is_object()) {
         return absl::InvalidArgumentError(
-            "V2 header variable spec is missing _mdio_zarray.");
+            "V2 header variable spec is missing a valid (object) "
+            "_mdio_zarray.");
       }
       array_metadata = spec["_mdio_zarray"];
       if (spec.contains("_mdio_zattrs")) {
+        if (!spec["_mdio_zattrs"].is_object()) {
+          return absl::InvalidArgumentError(
+              "V2 header variable spec _mdio_zattrs must be an object.");
+        }
         attrs = spec["_mdio_zattrs"];
       }
       if (array_metadata.contains("dtype") &&
@@ -169,14 +206,18 @@ class HeaderVariable : public VariableBase {
     if (array_metadata.contains("shape") &&
         array_metadata["shape"].is_array()) {
       for (const auto& dim : array_metadata["shape"]) {
+        if (!dim.is_number_integer()) {
+          return absl::InvalidArgumentError(
+              "Header variable shape contains a non-integer entry.");
+        }
         shape.push_back(dim.get<Index>());
       }
     }
 
     MDIO_ASSIGN_OR_RETURN(
-        auto domain,
-        internal::BuildDomainFromShapeAndLabels(
-            shape, internal::ExtractDimensionLabels(array_metadata, attrs)));
+        auto labels, internal::ExtractDimensionLabels(array_metadata, attrs));
+    MDIO_ASSIGN_OR_RETURN(
+        auto domain, internal::BuildDomainFromShapeAndLabels(shape, labels));
 
     ::nlohmann::json metadata = attrs;
     metadata["variable_name"] = variable_name;
@@ -267,9 +308,13 @@ class HeaderVariable : public VariableBase {
    * @brief Builds the flat attribute blob to persist for this header variable.
    *
    * The live user attributes are the source of truth. Structural keys that
-   * live alongside the user attributes on disk (e.g. _ARRAY_DIMENSIONS) are
-   * re-injected from the original on-disk attributes so the round-trip is
-   * lossless.
+   * live alongside the user attributes on disk (e.g. _ARRAY_DIMENSIONS,
+   * long_name, dimension_names) are re-injected from the original on-disk
+   * attributes so the round-trip is lossless: PublishMetadata replaces the
+   * whole persisted attributes object (V2 .zattrs; the V3 zarr.json
+   * "attributes" member), so anything not carried here would be lost. The
+   * long_name VALUE comes from the live member (current truth), while
+   * dimension_names is structural and re-injected verbatim.
    */
   nlohmann::json BuildPublishAttrs() const {
     nlohmann::json attrs = nlohmann::json::object();
@@ -284,9 +329,18 @@ class HeaderVariable : public VariableBase {
             : (array_metadata_.contains("attributes")
                    ? array_metadata_["attributes"]
                    : nlohmann::json::object());
-    if (original.is_object() && original.contains("_ARRAY_DIMENSIONS") &&
-        !attrs.contains("_ARRAY_DIMENSIONS")) {
-      attrs["_ARRAY_DIMENSIONS"] = original["_ARRAY_DIMENSIONS"];
+    if (original.is_object()) {
+      if (original.contains("_ARRAY_DIMENSIONS") &&
+          !attrs.contains("_ARRAY_DIMENSIONS")) {
+        attrs["_ARRAY_DIMENSIONS"] = original["_ARRAY_DIMENSIONS"];
+      }
+      if (original.contains("long_name") && !attrs.contains("long_name")) {
+        attrs["long_name"] = longName;
+      }
+      if (original.contains("dimension_names") &&
+          !attrs.contains("dimension_names")) {
+        attrs["dimension_names"] = original["dimension_names"];
+      }
     }
     return attrs;
   }

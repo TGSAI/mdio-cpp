@@ -424,7 +424,10 @@ inline Future<void> WriteMetadata(
   // TensorStore writes numeric arrays, but metadata-only arrays are never
   // opened through TensorStore. Persist their child zarr.json files explicitly.
   for (const auto& json : json_variables) {
-    if (!GetJsonValue(json, "_mdio_header_only", false).get<bool>()) {
+    const nlohmann::json& header_flag = json.contains("_mdio_header_only")
+                                            ? json["_mdio_header_only"]
+                                            : nlohmann::json(nullptr);
+    if (!header_flag.is_boolean() || !header_flag.get<bool>()) {
       continue;
     }
 

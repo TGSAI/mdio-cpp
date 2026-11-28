@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/strings/escaping.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "mdio/dataset_validator.h"
@@ -1325,8 +1326,27 @@ inline Result<nlohmann::json> HeaderDataTypeFromCreation(
   if (dtype_creation == "V240") {
     return nlohmann::json({{"name", "raw_bytes"}});
   }
-  const uint64_t length_bytes =
-      static_cast<uint64_t>(std::stoull(dtype_creation.substr(1))) * 4;
+  // Checked parse: the creation schema pattern admits arbitrarily large
+  // counts, so std::stoull would either throw std::out_of_range (uncaught,
+  // e.g. "U99999999999999999999999") or the *4 below would silently wrap
+  // around 2^64 (e.g. "U4611686018427387904" -> length_bytes 0). Both must
+  // surface as InvalidArgumentError instead.
+  uint64_t count = 0;
+  if (!absl::SimpleAtoi(dtype_creation.substr(1), &count) || count == 0) {
+    return absl::InvalidArgumentError(
+        "Header dataType '" + dtype_creation +
+        "' has an unrepresentable item count: expected a positive integer "
+        "that fits in 64 bits.");
+  }
+  constexpr uint64_t kUtf32BytesPerElement = 4;
+  if (count > std::numeric_limits<uint64_t>::max() / kUtf32BytesPerElement) {
+    return absl::InvalidArgumentError(
+        "Header dataType '" + dtype_creation +
+        "' is not representable: length_bytes = " +
+        std::to_string(kUtf32BytesPerElement) + " * " + std::to_string(count) +
+        " overflows the 64-bit range.");
+  }
+  const uint64_t length_bytes = count * kUtf32BytesPerElement;
   return nlohmann::json({{"name", "fixed_length_utf32"},
                          {"configuration", {{"length_bytes", length_bytes}}}});
 }
@@ -1495,7 +1515,9 @@ inline tensorstore::Result<nlohmann::json> HeaderSpecFromCreation(
  * form, so a discovered header's storage layout is not carried.
  * @param header The header variable to serialize.
  * @return The creation-schema entry, or InvalidArgumentError when the
- *         header's dtype is not representable in the v1 creation schema.
+ *         header's dtype is not representable in the v1 creation schema or
+ *         when a shaped header carries missing/empty dimension labels (the
+ *         reader could not re-input such an entry).
  */
 inline Result<nlohmann::json> HeaderVariableToCreationJson(
     const HeaderVariable<>& header) {
@@ -1530,6 +1552,28 @@ inline Result<nlohmann::json> HeaderVariableToCreationJson(
   nlohmann::json labels = nlohmann::json::array();
   for (const auto& label : header.dimensions().labels()) {
     labels.push_back(std::string(label));
+  }
+  // A shaped header whose dimensions are unlabeled (e.g. a foreign store
+  // without dimension_names/_ARRAY_DIMENSIONS) must not be serialized: the
+  // reader resolves sizes from the label list, so an entry carrying empty
+  // labels would be rejected on re-input (unknown label "") and an entry
+  // carrying fewer labels than the rank would silently re-create a lower-rank
+  // header. Scalar headers (rank 0) legitimately serialize as [].
+  const std::size_t header_rank = header.rank();
+  if (header_rank > 0) {
+    bool labels_usable = labels.size() == header_rank;
+    for (const auto& label : labels) {
+      if (label.get<std::string>().empty()) {
+        labels_usable = false;
+      }
+    }
+    if (!labels_usable) {
+      return absl::InvalidArgumentError(
+          "Header variable '" + name + "' has rank " +
+          std::to_string(header_rank) +
+          " but its dimension labels are missing or empty; the creation "
+          "schema cannot represent an unlabeled shaped header.");
+    }
   }
   entry["dimensions"] = labels;
 

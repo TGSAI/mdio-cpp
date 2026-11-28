@@ -208,6 +208,10 @@ inline bool IsStructuredDType(ZarrVersion version,
  */
 inline bool IsV3Spec(const nlohmann::json& json_spec) {
   if (json_spec.contains("driver")) {
+    // Type-safe: a corrupt non-string driver must not throw.
+    if (!json_spec["driver"].is_string()) {
+      return false;
+    }
     std::string driver = json_spec["driver"].get<std::string>();
     return driver == "zarr3";
   }

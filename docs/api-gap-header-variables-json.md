@@ -126,6 +126,45 @@ drop, never a per-header warning.
 - `headerVariables: []` (key present, empty) behaves exactly like an absent
   key and is never emitted by `to_json()`.
 
+## Commit semantics (edited headers)
+
+`Dataset::CommitMetadata()` writes edited header variables through two
+mechanisms whose responsibilities are kept disjoint:
+
+- `write_zmetadata` (V2: consolidated `.zmetadata`; V3: root group
+  `zarr.json`) receives every header's commit spec (`ToCommitJson()`), so the
+  consolidated/registration view always carries the current attributes —
+  including `long_name` and, when the reduced metadata has it,
+  `dimension_names`.
+- `HeaderVariable::PublishMetadata()` rewrites the persisted attributes of
+  modified headers only (V2: `<name>/.zattrs`; V3: `<name>/zarr.json`
+  "attributes" member).
+
+For V3 both mechanisms would otherwise write the same child `zarr.json`
+unsynchronized, with the final `attributes` content depending on completion
+order. `CommitMetadata` therefore excludes modified headers from the spec
+vector handed to `write_zmetadata` on V3: each modified child `zarr.json` has
+exactly one writer (`PublishMetadata`), and unmodified children are rewritten
+idempotently from their commit specs. A header-only V3 dataset whose every
+header is modified in the same commit falls back to the unfiltered vector so
+the root metadata write still happens; both writers persist the same
+`long_name`/`_ARRAY_DIMENSIONS` data, so the residual ordering
+nondeterminism there is benign.
+
+`BuildPublishAttrs()` re-injects the structural keys that live alongside the
+user attributes on disk (`_ARRAY_DIMENSIONS`, `long_name`, `dimension_names`)
+from the original on-disk attributes; the `long_name` VALUE comes from the
+live member, so an edited long name survives publish+commit. Without this, a
+commit on a Python-written header (which stores `long_name` inside its
+attributes) silently stripped the key from the persisted attributes while the
+consolidated V2 view kept it.
+
+Invariant note (V3): `dimension_names` is a top-level `zarr.json` key. The
+consolidated commit spec additionally mirrors it inside `attributes`
+(`ToCommitJson`), matching what the V2 `.zmetadata` entry needs; a direct
+`PublishMetadata` write does not add that mirror. Readers resolve labels from
+the top-level key first, so both forms are equivalent on re-open.
+
 ## Interop boundary
 
 mdio-python v1.2.3 has no creation-JSON consumer: create is programmatic
