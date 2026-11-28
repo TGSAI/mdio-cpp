@@ -29,6 +29,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "mdio/dataset_validator.h"
+#include "mdio/header_variable.h"
 #include "mdio/impl.h"
 #include "mdio/variable.h"
 #include "mdio/zarr/zarr.h"
@@ -692,6 +693,18 @@ get_dimensions(nlohmann::json& spec /*NOLINT*/) {
  *                from spec's "zarr_version" field, defaulting to V3.
  * @return A vector of Variable specs or an error if the Dataset spec is invalid
  */
+// The header-variable creation translator lives in mdio::internal below (it
+// shares the serializer block's context); Construct needs it before that
+// point, so it is forward-declared here.
+namespace mdio {
+namespace internal {
+tensorstore::Result<nlohmann::json> HeaderSpecFromCreation(
+    const nlohmann::json& entry,
+    const std::unordered_map<std::string, uint64_t>& dimensionMap,
+    const std::string& path, mdio::zarr::ZarrVersion version);
+}  // namespace internal
+}  // namespace mdio
+
 inline tensorstore::Result<
     std::tuple<nlohmann::json, std::vector<nlohmann::json>>>
 Construct(nlohmann::json& spec /*NOLINT*/, const std::string& path,
@@ -732,6 +745,43 @@ Construct(nlohmann::json& spec /*NOLINT*/, const std::string& path,
     }
     datasetSpec.emplace_back(variableSpec.value());
   }
+
+  // Header variables translate after the standard variables so that
+  // json_variables[0] stays the first standard variable whenever one exists:
+  // the metadata writers use it for version detection and base-path
+  // derivation. Header specs are appended, never interleaved. A header-only
+  // spec vector therefore starts with a header spec, whose "driver" and
+  // kvstore path carry the same information the writers need.
+  // validate_coordinates_present() above reads only spec["variables"], so
+  // header variables cannot be coordinates and need no check there.
+  if (spec.contains("headerVariables")) {
+    // The creation schema cannot express cross-field uniqueness, so name
+    // collisions (header vs. variable, header vs. header) are rejected here.
+    std::set<std::string> taken_names;
+    for (const auto& variable : spec["variables"]) {
+      taken_names.insert(variable.at("name").get<std::string>());
+    }
+    for (const auto& entry : spec["headerVariables"]) {
+      if (!entry.contains("name") || !entry["name"].is_string()) {
+        return absl::InvalidArgumentError(
+            "headerVariables entry is missing a string \"name\".");
+      }
+      const std::string header_name = entry["name"].get<std::string>();
+      if (taken_names.count(header_name) > 0) {
+        return absl::InvalidArgumentError(
+            "Header variable '" + header_name +
+            "' collides with an existing variable or header variable name.");
+      }
+      taken_names.insert(header_name);
+      auto headerSpec = mdio::internal::HeaderSpecFromCreation(
+          entry, dimensionMap, path, zarr_version);
+      if (!headerSpec.status().ok()) {
+        return headerSpec.status();
+      }
+      datasetSpec.emplace_back(headerSpec.value());
+    }
+  }
+
   if (!spec.contains("metadata")) {
     spec["metadata"] = nlohmann::json::object();
   }
@@ -1114,6 +1164,387 @@ inline Result<nlohmann::json> VariableToCreationJson(
   if (!coordinates.empty()) {
     entry["coordinates"] = coordinates;
   }
+  return entry;
+}
+
+// ==========================================================================
+// Creation-JSON header variable translation
+// ==========================================================================
+
+/**
+ * @brief Normalizes a V2 numpy typestring into the creation-schema form.
+ *
+ * Accepts the optional numpy byte-order prefix ("<", ">", "|", "="). The
+ * count must match the creation schema's "^[SU][1-9][0-9]*$" item form (no
+ * leading zero), so "U0"/"U01" are rejected.
+ * @param typestr The raw V2 "dtype" string (e.g. "<U40", "|S8").
+ * @return The creation form ("U40", "S8"), or an error.
+ */
+inline Result<std::string> HeaderCreationDtypeFromV2Typestr(
+    const std::string& typestr) {
+  size_t pos = 0;
+  if (!typestr.empty() && (typestr[0] == '<' || typestr[0] == '>' ||
+                           typestr[0] == '|' || typestr[0] == '=')) {
+    pos = 1;
+  }
+  if (pos >= typestr.size()) {
+    return absl::InvalidArgumentError("V2 header dtype '" + typestr +
+                                      "' has no kind character.");
+  }
+  const char kind = typestr[pos];
+  if (kind != 'U' && kind != 'S') {
+    return absl::InvalidArgumentError(
+        "V2 header dtype '" + typestr +
+        "' is not a U/S string type; the creation schema cannot express it.");
+  }
+  const std::string count = typestr.substr(pos + 1);
+  if (count.empty() ||
+      count.find_first_not_of("0123456789") != std::string::npos ||
+      count[0] == '0') {
+    return absl::InvalidArgumentError("V2 header dtype '" + typestr +
+                                      "' has an invalid item count.");
+  }
+  return std::string(1, kind) + count;
+}
+
+/**
+ * @brief Validates a creation-schema header dataType string.
+ *
+ * The strict creation form: "U<n>"/"S<n>" (n >= 1, no leading zero) or
+ * "V240". The creation schema enforces the same pattern; this is the
+ * defense-in-depth re-check for direct internal calls.
+ */
+inline Result<std::string> ValidateHeaderCreationDtype(
+    const std::string& dtype) {
+  if (dtype == "V240") {
+    return dtype;
+  }
+  if (dtype.size() < 2 || (dtype[0] != 'U' && dtype[0] != 'S')) {
+    return absl::InvalidArgumentError(
+        "Header dataType '" + dtype +
+        "' is not supported: expected \"U<n>\", \"S<n>\" or \"V240\".");
+  }
+  const std::string count = dtype.substr(1);
+  if (count.empty() ||
+      count.find_first_not_of("0123456789") != std::string::npos ||
+      count[0] == '0') {
+    return absl::InvalidArgumentError(
+        "Header dataType '" + dtype +
+        "' has an invalid item count: expected \"U<n>\"/\"S<n>\" with n >= 1.");
+  }
+  return dtype;
+}
+
+/**
+ * @brief Creation-schema header dataType from the on-disk dtype.
+ *
+ * Implements the header dtype mapping table
+ * (docs/api-gap-header-variables-json.md):
+ *   - V2 read: "<Un"/">Un"/"|Un"/"=Un" and the S equivalents -> "U<n>"/"S<n>"
+ *     (byte-order prefix stripped).
+ *   - V3 read (dtype_on_disk is the data_type "name"):
+ *     "fixed_length_utf32" + length_bytes = 4*n exactly -> "U<n>";
+ *     "raw_bytes" -> "V240"; every other V3 name (fixed_length_ascii,
+ *     string, variable_length_utf8, null_terminated_bytes,
+ *     variable_length_bytes, numpy.datetime64, numpy.timedelta64, ...) is
+ *     unrepresentable and errors loudly.
+ * @param dtype_on_disk V2 numpy typestring, or the V3 data_type name.
+ * @param version The Zarr version the dtype was discovered under.
+ * @param length_bytes The V3 "fixed_length_utf32" configuration value; only
+ *                     consulted for V3.
+ * @return The creation dataType JSON string, or InvalidArgumentError when
+ *         the dtype has no v1 creation representation.
+ */
+inline Result<nlohmann::json> HeaderDataTypeToCreation(
+    const std::string& dtype_on_disk, zarr::ZarrVersion version,
+    std::optional<uint64_t> length_bytes = std::nullopt) {
+  if (version == zarr::ZarrVersion::kV2) {
+    auto typestr = HeaderCreationDtypeFromV2Typestr(dtype_on_disk);
+    if (!typestr.ok()) {
+      return typestr.status();
+    }
+    return nlohmann::json(typestr.value());
+  }
+  if (dtype_on_disk == "fixed_length_utf32") {
+    if (!length_bytes.has_value() || *length_bytes == 0 ||
+        *length_bytes % 4 != 0) {
+      return absl::InvalidArgumentError(
+          "V3 header data type 'fixed_length_utf32' with length_bytes " +
+          (length_bytes.has_value() ? std::to_string(*length_bytes)
+                                    : std::string("missing")) +
+          " is not representable: length_bytes must be 4*n with n >= 1.");
+    }
+    return nlohmann::json("U" + std::to_string(*length_bytes / 4));
+  }
+  if (dtype_on_disk == "raw_bytes") {
+    return nlohmann::json("V240");
+  }
+  return absl::InvalidArgumentError(
+      "V3 header data type '" + dtype_on_disk +
+      "' is not representable in the v1 creation schema (supported: "
+      "fixed_length_utf32 with length_bytes = 4*n, raw_bytes).");
+}
+
+/**
+ * @brief On-disk header dtype from a creation-schema dataType string.
+ *
+ * Inverse of HeaderDataTypeToCreation:
+ *   - V2 write: "U<n>" -> "<Un", "S<n>" -> "|Sn"; "V240" has no V2
+ *     representation (the Python raw-headers feature is V3-only) and errors.
+ *   - V3 write: "U<n>" -> {"name": "fixed_length_utf32",
+ *     "configuration": {"length_bytes": 4*n}}; "V240" -> {"name":
+ *     "raw_bytes"}; "S<n>" is rejected in v1 because no real store pins the
+ *     "fixed_length_ascii" on-disk configuration yet.
+ * @param dtype_creation The creation dataType ("U<n>", "S<n>" or "V240").
+ * @param version The Zarr version to target.
+ * @return The on-disk dtype (V2 typestring or V3 data_type object), or an
+ *         error when the mapping does not exist.
+ */
+inline Result<nlohmann::json> HeaderDataTypeFromCreation(
+    const std::string& dtype_creation, zarr::ZarrVersion version) {
+  auto validated = ValidateHeaderCreationDtype(dtype_creation);
+  if (!validated.ok()) {
+    return validated.status();
+  }
+  if (version == zarr::ZarrVersion::kV2) {
+    if (dtype_creation == "V240") {
+      return absl::InvalidArgumentError(
+          "Header dataType 'V240' has no V2 representation: the raw_bytes "
+          "data type is a Zarr V3 feature.");
+    }
+    const std::string typestr =
+        (dtype_creation[0] == 'U' ? "<" : "|") + dtype_creation;
+    return nlohmann::json(typestr);
+  }
+  if (dtype_creation[0] == 'S') {
+    return absl::InvalidArgumentError(
+        "Header dataType '" + dtype_creation +
+        "' cannot be created on a Zarr V3 store: no on-disk pin exists for "
+        "the fixed_length_ascii configuration yet.");
+  }
+  if (dtype_creation == "V240") {
+    return nlohmann::json({{"name", "raw_bytes"}});
+  }
+  const uint64_t length_bytes =
+      static_cast<uint64_t>(std::stoull(dtype_creation.substr(1))) * 4;
+  return nlohmann::json({{"name", "fixed_length_utf32"},
+                         {"configuration", {{"length_bytes", length_bytes}}}});
+}
+
+/**
+ * @brief Builds the complete V3 "zarr.json" metadata for a created header.
+ *
+ * The create path persists "_mdio_array_metadata" verbatim (zarr_v3.h
+ * BuildHeaderOnlyArrayMetadata), so the blob must be a complete, valid V3
+ * array document, not a minimal stub. Mirrors the on-disk forms the
+ * DatasetMetadataOnlyOpenTest fixtures pin. chunks equal the shape (full
+ * over-partitioning is the convention for tiny metadata-only arrays) and
+ * fill_value is null for both versions (schema-legal; avoids inventing a
+ * byte-string encoding for S<n> dtypes).
+ */
+inline nlohmann::json BuildCreatedHeaderArrayMetadata(
+    const nlohmann::json& shape, const std::vector<std::string>& labels,
+    const nlohmann::json& data_type, const nlohmann::json& attrs) {
+  nlohmann::json metadata = {
+      {"zarr_format", 3},
+      {"node_type", "array"},
+      {"shape", shape},
+      {"data_type", data_type},
+      {"chunk_grid",
+       {{"name", "regular"}, {"configuration", {{"chunk_shape", shape}}}}},
+      {"chunk_key_encoding",
+       {{"name", "default"}, {"configuration", {{"separator", "/"}}}}},
+      {"fill_value", nullptr},
+      {"codecs", nlohmann::json::array({{{"name", "bytes"}}})},
+      {"attributes", attrs}};
+  if (!labels.empty()) {
+    metadata["dimension_names"] = labels;
+  }
+  return metadata;
+}
+
+/**
+ * @brief Builds the complete V2 ".zarray" metadata for a created header.
+ *
+ * The V2 create path persists "_mdio_zarray" verbatim (zarr_v2.h
+ * BuildHeaderOnlyZarray passes it through; GetZarray rejects string dtypes),
+ * so the blob must be a complete, valid V2 .zarray document.
+ */
+inline nlohmann::json BuildCreatedHeaderZarray(const nlohmann::json& shape,
+                                               const std::string& dtype) {
+  return {{"zarr_format", 2},
+          {"shape", shape},
+          {"chunks", shape},
+          {"dtype", dtype},
+          {"compressor", nullptr},
+          {"fill_value", nullptr},
+          {"order", "C"},
+          {"filters", nullptr},
+          {"dimension_separator", "/"}};
+}
+
+/**
+ * @brief Translates one creation-schema headerVariables entry into the
+ * internal header-only spec that HeaderVariable::FromSpec consumes.
+ *
+ * The fabricated internal spec carries the complete on-disk metadata forms
+ * (see BuildCreatedHeaderArrayMetadata / BuildCreatedHeaderZarray) because
+ * the create path persists those blobs verbatim. The kvstore path always
+ * ends in the entry name, which is how FromSpec derives the variable name.
+ * A stored long_name equal to the variable name is not re-emitted by the
+ * serializer (FromSpec defaults it), so longName is only injected when the
+ * entry carries it.
+ * @param entry A schema-valid headerVariables entry.
+ * @param dimensionMap The dataset dimensions registered by the variables.
+ * @param path The dataset path (kvstore location is resolved from it).
+ * @param version The Zarr version to target.
+ * @return The internal header-only spec, or InvalidArgumentError for an
+ *         unregistered dimension label, a non-string dimension, or an
+ *         unrepresentable dataType.
+ */
+inline tensorstore::Result<nlohmann::json> HeaderSpecFromCreation(
+    const nlohmann::json& entry,
+    const std::unordered_map<std::string, uint64_t>& dimensionMap,
+    const std::string& path, zarr::ZarrVersion version) {
+  if (!entry.contains("name") || !entry["name"].is_string()) {
+    return absl::InvalidArgumentError(
+        "Header variable entry is missing a string \"name\".");
+  }
+  const std::string name = entry["name"].get<std::string>();
+  if (!entry.contains("dimensions") || !entry["dimensions"].is_array()) {
+    return absl::InvalidArgumentError("Header variable '" + name +
+                                      "' is missing a \"dimensions\" array.");
+  }
+  std::vector<std::string> labels;
+  for (const auto& dimension : entry["dimensions"]) {
+    if (!dimension.is_string()) {
+      return absl::InvalidArgumentError(
+          "Header variable '" + name +
+          "' has a non-string dimension label; the creation schema only "
+          "accepts the string-label form.");
+    }
+    labels.push_back(dimension.get<std::string>());
+  }
+  nlohmann::json shape = nlohmann::json::array();
+  for (const auto& label : labels) {
+    const auto it = dimensionMap.find(label);
+    if (it == dimensionMap.end()) {
+      return absl::InvalidArgumentError(
+          "Header variable '" + name + "' references dimension '" + label +
+          "' which is not registered by the dataset variables.");
+    }
+    shape.push_back(it->second);
+  }
+  if (!entry.contains("dataType") || !entry["dataType"].is_string()) {
+    return absl::InvalidArgumentError("Header variable '" + name +
+                                      "' is missing a string \"dataType\".");
+  }
+  auto data_type =
+      HeaderDataTypeFromCreation(entry["dataType"].get<std::string>(), version);
+  if (!data_type.ok()) {
+    return absl::InvalidArgumentError(
+        "Header variable '" + name +
+        "': " + std::string(data_type.status().message()));
+  }
+
+  MDIO_ASSIGN_OR_RETURN(auto loc, zarr::ResolveKvStoreLocation(path));
+  nlohmann::json attrs = nlohmann::json::object();
+  if (entry.contains("metadata") && entry["metadata"].is_object() &&
+      entry["metadata"].contains("attributes") &&
+      entry["metadata"]["attributes"].is_object()) {
+    attrs = entry["metadata"]["attributes"];
+  }
+  if (entry.contains("longName") && entry["longName"].is_string()) {
+    attrs["long_name"] = entry["longName"];
+  }
+
+  nlohmann::json spec = {{"_mdio_header_only", true},
+                         {"driver", version == zarr::ZarrVersion::kV3
+                                        ? std::string(zarr::v3::kDriverName)
+                                        : std::string(zarr::v2::kDriverName)},
+                         {"kvstore", zarr::BuildKvStoreSpec(loc, name)}};
+  if (version == zarr::ZarrVersion::kV3) {
+    spec["_mdio_array_metadata"] = BuildCreatedHeaderArrayMetadata(
+        shape, labels, data_type.value(), attrs);
+  } else {
+    spec["_mdio_zarray"] =
+        BuildCreatedHeaderZarray(shape, data_type.value().get<std::string>());
+    // The fabricated _ARRAY_DIMENSIONS always mirrors the entry's declared
+    // dimensions so the store metadata stays self-consistent.
+    if (!labels.empty()) {
+      attrs["_ARRAY_DIMENSIONS"] = labels;
+    }
+    spec["_mdio_zattrs"] = attrs;
+  }
+  return spec;
+}
+
+/**
+ * @brief Serializes one header variable into a creation-schema
+ * headerVariables entry.
+ *
+ * Mirrors VariableToCreationJson but is sourced purely from live header
+ * state: name, dtype, dimensions, long name and the published attributes.
+ * The entry never carries kvstore, driver, store-only "_mdio_" keys, chunks
+ * or compressor keys --
+ * ToCommitJson() remains the store/commit form and is not reused. The
+ * stored long_name defaults to the variable name (FromSpec), so longName is
+ * emitted only when it differs; a store-carried long_name equal to the name
+ * is lost on re-create (documented limitation). Physical layout (chunk
+ * grid, compressor, codecs) is deliberately not part of the v1 creation
+ * form, so a discovered header's storage layout is not carried.
+ * @param header The header variable to serialize.
+ * @return The creation-schema entry, or InvalidArgumentError when the
+ *         header's dtype is not representable in the v1 creation schema.
+ */
+inline Result<nlohmann::json> HeaderVariableToCreationJson(
+    const HeaderVariable<>& header) {
+  const std::string& name = header.get_variable_name();
+  const zarr::ZarrVersion version = header.zarr_version();
+
+  nlohmann::json entry;
+  entry["name"] = name;
+
+  std::optional<uint64_t> length_bytes;
+  if (version == zarr::ZarrVersion::kV3) {
+    const nlohmann::json& array_metadata = header.get_array_metadata();
+    if (array_metadata.contains("data_type") &&
+        array_metadata["data_type"].is_object() &&
+        array_metadata["data_type"].contains("configuration") &&
+        array_metadata["data_type"]["configuration"].is_object() &&
+        array_metadata["data_type"]["configuration"].contains("length_bytes")) {
+      length_bytes =
+          array_metadata["data_type"]["configuration"]["length_bytes"]
+              .get<uint64_t>();
+    }
+  }
+  auto data_type =
+      HeaderDataTypeToCreation(header.get_dtype_name(), version, length_bytes);
+  if (!data_type.ok()) {
+    return absl::InvalidArgumentError(
+        "Header variable '" + name +
+        "': " + std::string(data_type.status().message()));
+  }
+  entry["dataType"] = data_type.value();
+
+  nlohmann::json labels = nlohmann::json::array();
+  for (const auto& label : header.dimensions().labels()) {
+    labels.push_back(std::string(label));
+  }
+  entry["dimensions"] = labels;
+
+  if (header.get_long_name() != name) {
+    entry["longName"] = header.get_long_name();
+  }
+
+  const nlohmann::json reduced_metadata = header.getReducedMetadata();
+  nlohmann::json attrs = header.BuildPublishAttrs();
+  if (reduced_metadata.contains("dimension_names")) {
+    attrs["dimension_names"] = reduced_metadata["dimension_names"];
+  }
+  nlohmann::json metadata_block;
+  metadata_block["attributes"] = attrs;
+  entry["metadata"] = metadata_block;
   return entry;
 }
 

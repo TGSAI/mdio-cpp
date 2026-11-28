@@ -83,10 +83,16 @@ inline Future<void> write_zmetadata(
     const ::nlohmann::json& dataset_metadata,
     const std::vector<::nlohmann::json>& json_variables,
     tensorstore::Context context = tensorstore::Context::Default()) {
-  zarr::ZarrVersion version = zarr::ZarrVersion::kV2;
-  if (!json_variables.empty()) {
-    version = zarr::GetVersionFromSpec(json_variables[0]);
+  // The writers derive the version and the base kvstore path from
+  // json_variables[0]; an empty spec vector carries neither, so there is
+  // nothing to persist (an empty dataset only needs its root group, which
+  // the array-less create leaves untouched).
+  if (json_variables.empty()) {
+    auto pair = tensorstore::PromiseFuturePair<void>::Make();
+    pair.promise.SetResult(absl::OkStatus());
+    return pair.future;
   }
+  zarr::ZarrVersion version = zarr::GetVersionFromSpec(json_variables[0]);
   return zarr::WriteDatasetMetadata(version, dataset_metadata, json_variables,
                                     context);
 }
@@ -1402,36 +1408,6 @@ class Dataset {
   const nlohmann::json& getMetadata() const { return metadata; }
 
   /**
-   * @brief Applies the header variable policy for to_json().
-   * @details A dataset holding only header variables has nothing to
-   * serialize, so the error makes the gap loud instead of returning an
-   * empty partial JSON. A mixed dataset serializes only its standard
-   * variables, so a single aggregate warning states how many header
-   * variables the partial output omits (never one warning per header).
-   * @param header_keys Names of the dataset's header variables.
-   * @return OkStatus when serialization may proceed, or an error.
-   */
-  absl::Status CheckHeaderVariablesForToJson(
-      const std::vector<std::string>& header_keys) const {
-    if (header_keys.empty()) {
-      return absl::OkStatus();
-    }
-    if (variables.get_iterable_accessor().empty()) {
-      return absl::InvalidArgumentError(
-          "to_json() found no standard variables to serialize: the dataset "
-          "contains only header variables and the creation schema consumed "
-          "by from_json() has no representation for them, so the output "
-          "could not preserve anything. Creation-side header variable "
-          "support is a prerequisite.");
-    }
-    ABSL_LOG(WARNING)
-        << "to_json() excluded " << header_keys.size()
-        << " header variable(s): the creation schema consumed by from_json() "
-           "has no representation for them, so the output is partial.";
-    return absl::OkStatus();
-  }
-
-  /**
    * @brief Serializes the Dataset into the creation JSON consumed by
    * from_json().
    * @details \b Usage
@@ -1447,27 +1423,27 @@ class Dataset {
    * validated against the dataset creation schema before being returned, so
    * a successful result can be fed back to from_json().
    *
-   * Only standard variables are serialized. Metadata-only header variables
-   * have no creation-schema representation: a dataset mixing standard and
-   * header variables serializes the standard variables and emits exactly one
-   * ABSL_LOG(WARNING) stating how many header variables were excluded, so
-   * the output is partial and re-creating from it drops the headers. A
-   * dataset with header variables but no standard variables fails with an
-   * absl::InvalidArgumentError, because there is nothing to serialize and
-   * from_json() could not preserve anything. Full header variable round-trip
-   * support waits on creation-side header variable support.
+   * Header variables are fully preserved: each one is serialized into the
+   * optional root "headerVariables" array (name, dataType from the U<n>/S<n>/
+   * V240 families, dimension labels, longName when it differs from the name,
+   * and the published attributes). Datasets without header variables omit
+   * the key entirely, keeping the output byte-identical to header-free
+   * serialization. Physical layout is deliberately not part of the v1
+   * creation form: a discovered header's chunk grid, compressor and codecs
+   * are not carried, so re-creating preserves name, dtype, shape and
+   * attributes but not the storage layout.
+   *
+   * A header whose dtype is not representable in the v1 creation schema
+   * (V3 fixed_length_ascii/string/variable-length/datetime families, or
+   * fixed_length_utf32 whose length_bytes is not 4*n) makes to_json() fail
+   * with an absl::InvalidArgumentError naming the header variable and dtype
+   * -- never a silent drop.
    * @param defaults Whether to include default values in the underlying
    * spec serialization.
    * @return The creation JSON on success, or an error.
    */
   Result<nlohmann::json> to_json(
       IncludeDefaults defaults = IncludeDefaults{}) const {
-    absl::Status header_status =
-        CheckHeaderVariablesForToJson(header_variables.get_iterable_accessor());
-    if (!header_status.ok()) {
-      return header_status;
-    }
-
     nlohmann::json out;
     out["metadata"] = metadata;
     out["variables"] = nlohmann::json::array();
@@ -1485,6 +1461,23 @@ class Dataset {
                             internal::VariableToCreationJson(
                                 var_result.value(), var_coordinates, defaults));
       out["variables"].push_back(entry);
+    }
+
+    out["headerVariables"] = nlohmann::json::array();
+    for (const auto& key : header_variables.get_iterable_accessor()) {
+      auto header_result = header_variables.at(key);
+      if (!header_result.ok()) {
+        return header_result.status();
+      }
+      MDIO_ASSIGN_OR_RETURN(
+          const nlohmann::json entry,
+          internal::HeaderVariableToCreationJson(header_result.value()));
+      out["headerVariables"].push_back(entry);
+    }
+    if (out["headerVariables"].empty()) {
+      // Header-free datasets keep the exact b1413b7 output shape: the
+      // optional key is only present when it carries entries.
+      out.erase("headerVariables");
     }
 
     // The output must be consumable by from_json(); validate a copy because

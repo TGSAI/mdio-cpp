@@ -410,6 +410,15 @@ class HeaderVariable : public VariableBase {
   const std::string& get_dtype_name() const { return dtypeName_; }
   zarr::ZarrVersion zarr_version() const { return zarr_version_; }
 
+  /**
+   * @brief The original on-disk array metadata blob this header was built
+   * from (V2: the .zarray JSON; V3: the parsed zarr.json).
+   *
+   * The creation-JSON serializer needs the V3 data_type configuration
+   * (length_bytes) that the dtype name alone does not carry.
+   */
+  const ::nlohmann::json& get_array_metadata() const { return array_metadata_; }
+
  private:
   tensorstore::IndexDomain<> domain_;
   std::string dtypeName_;

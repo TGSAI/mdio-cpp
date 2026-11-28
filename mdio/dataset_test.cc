@@ -1710,6 +1710,20 @@ nlohmann::json FindVariableEntry(const nlohmann::json& creation_json,
   return nlohmann::json();
 }
 
+/**
+ * @brief Returns the headerVariables entry with the given name from a
+ * creation JSON, or a null JSON when absent.
+ */
+nlohmann::json FindHeaderEntry(const nlohmann::json& creation_json,
+                               const std::string& name) {
+  for (const auto& entry : creation_json.at("headerVariables")) {
+    if (entry.at("name") == name) {
+      return entry;
+    }
+  }
+  return nlohmann::json();
+}
+
 TEST_P(DatasetVersionTest, toJsonRoundTrip) {
   auto json_vars = GetToyExample();
   auto datasetRes = mdio::Dataset::from_json(json_vars, base_path_, version_,
@@ -1827,9 +1841,10 @@ TEST_P(DatasetVersionTest, toJsonOutputPassesSchemaValidation) {
 // spec. The remaining struct limitation is cross-tool (zarr-python write
 // dialect, Issue 01) — not mdio-cpp round-trip.
 
-TEST(Dataset, toJsonRejectsHeaderOnlyDatasetLoudly) {
+TEST(Dataset, toJsonHeaderOnlyDatasetRoundTrips) {
   // Header variables can only be built through Dataset::Open with a
-  // header-only spec; from_json() has no creation representation for them.
+  // header-only spec; this fixture is the V3 scalar form (length_bytes 4,
+  // i.e. the on-disk "<U1" equivalent).
   const nlohmann::json metadata = {
       {"name", "header_only"},
       {"apiVersion", "1.0.0"},
@@ -1853,32 +1868,64 @@ TEST(Dataset, toJsonRejectsHeaderOnlyDatasetLoudly) {
     }
   })");
 
-  auto dsRes =
-      mdio::Dataset::Open(metadata, {header_spec}, mdio::constants::kOpen);
+  std::filesystem::remove_all("zarrs/to_json_header_only");
+  auto dsRes = mdio::Dataset::Open(metadata, {header_spec},
+                                   mdio::constants::kCreateClean);
   ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
   auto ds = dsRes.value();
   ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
   ASSERT_TRUE(ds.variables.get_iterable_accessor().empty());
 
   auto jsonRes = ds.to_json();
-  ASSERT_FALSE(jsonRes.status().ok());
-  EXPECT_EQ(jsonRes.status().code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(jsonRes.status().message(),
-              testing::HasSubstr("no standard variables"));
-  EXPECT_THAT(jsonRes.status().message(),
-              testing::HasSubstr("header variables"));
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  // Header-only datasets keep "variables" present and empty, with the
+  // header carried in the optional "headerVariables" array.
+  EXPECT_EQ(creation_json.at("variables"), nlohmann::json::array());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 1);
+  const nlohmann::json& entry = creation_json.at("headerVariables").at(0);
+  EXPECT_EQ(entry.at("name"), "segy_file_header");
+  // length_bytes 4 -> the "U1" creation form.
+  EXPECT_EQ(entry.at("dataType"), "U1");
+  EXPECT_EQ(entry.at("dimensions"), nlohmann::json::array());
+  EXPECT_FALSE(entry.contains("longName"));
+  EXPECT_EQ(entry.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+
+  const std::string copy_path = "zarrs/to_json_header_only_roundtrip";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV3,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+    EXPECT_TRUE(copy.variables.get_iterable_accessor().empty());
+    ASSERT_EQ(copy.header_variables.get_iterable_accessor().size(), 1);
+    auto copied_header = copy.header_variables.at("segy_file_header");
+    ASSERT_TRUE(copied_header.status().ok()) << copied_header.status();
+
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  // The copy is destroyed here so the kvstore releases its files before the
+  // directory cleanup (NFS silly-rename otherwise keeps them busy).
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all("zarrs/to_json_header_only");
 }
 
-TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
+TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsHeaderVariables) {
   auto json_vars = GetToyExample();
   auto validated = Construct(json_vars, base_path_, version_);
   ASSERT_TRUE(validated.status().ok()) << validated.status();
   auto [metadata, normal_specs] = validated.value();
 
-  // Two header variables prove the warning is a single aggregate, not one
-  // per header variable. The specs must be shaped for the parametrized zarr
-  // version: V2 consolidated metadata writes "_mdio_zarray" verbatim, while
-  // V3 persists the child zarr.json from "_mdio_array_metadata".
+  // Two header variables prove full preservation is not limited to one. The
+  // specs must be shaped for the parametrized zarr version: V2 consolidated
+  // metadata writes "_mdio_zarray" verbatim, while V3 persists the child
+  // zarr.json from "_mdio_array_metadata".
   std::vector<nlohmann::json> specs = normal_specs;
   if (version_ == mdio::zarr::ZarrVersion::kV2) {
     specs.push_back(nlohmann::json::parse(R"({
@@ -1954,11 +2001,10 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
   ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 2);
   ASSERT_EQ(ds.variables.get_iterable_accessor().size(), 9);
 
+  // Full preservation emits no warning.
   absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
-                       testing::AllOf(testing::HasSubstr("2 header variable"),
-                                      testing::HasSubstr("partial"))))
-      .Times(1);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_, testing::_))
+      .Times(0);
   log.StartCapturingLogs();
 
   auto jsonRes = ds.to_json();
@@ -1966,14 +2012,26 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
   ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
   nlohmann::json creation_json = jsonRes.value();
 
-  // Only the standard variables are serialized.
+  // Both collections are serialized.
   ASSERT_EQ(creation_json.at("variables").size(), 9);
-  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_file_header").is_null());
-  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_trace_header").is_null());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 2);
+  const std::string expected_dtype =
+      version_ == mdio::zarr::ZarrVersion::kV2 ? "U40" : "U1";
+  const nlohmann::json file_header =
+      FindHeaderEntry(creation_json, "segy_file_header");
+  ASSERT_FALSE(file_header.is_null());
+  EXPECT_EQ(file_header.at("dataType"), expected_dtype);
+  EXPECT_EQ(file_header.at("dimensions"), nlohmann::json::array());
+  EXPECT_EQ(file_header.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+  const nlohmann::json trace_header =
+      FindHeaderEntry(creation_json, "segy_trace_header");
+  ASSERT_FALSE(trace_header.is_null());
+  EXPECT_EQ(trace_header.at("dataType"), expected_dtype);
+  EXPECT_EQ(trace_header.at("metadata").at("attributes").at("traceHeader"),
+            "C02 EXAMPLE");
 
-  // Partial round-trip: the standard variables are preserved; the header
-  // variables are intentionally absent from the re-created dataset (the
-  // creation schema cannot represent them yet).
+  // Full round-trip: both collections survive the re-create.
   const std::string copy_path = base_path_ + "_to_json_mixed_roundtrip";
   std::filesystem::remove_all(copy_path);
   {
@@ -1984,10 +2042,11 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
 
     EXPECT_EQ(ds.variables.get_iterable_accessor(),
               copy.variables.get_iterable_accessor());
-    EXPECT_TRUE(copy.header_variables.get_iterable_accessor().empty());
+    EXPECT_EQ(ds.header_variables.get_iterable_accessor(),
+              copy.header_variables.get_iterable_accessor());
 
-    // The copy has no header variables, so its serialization reproduces the
-    // partial output of the original exactly.
+    // The copy serializes to the same creation JSON: the logical schema,
+    // headers included, survives the round-trip unchanged.
     auto copyJsonRes = copy.to_json();
     ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
     EXPECT_EQ(copyJsonRes.value(), creation_json);
@@ -2012,6 +2071,71 @@ TEST_P(DatasetVersionTest, toJsonWithoutHeaderVariablesEmitsNoWarning) {
 
   auto jsonRes = ds.to_json();
   ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+
+  // Header-free output has no "headerVariables" key at all.
+  EXPECT_FALSE(jsonRes.value().contains("headerVariables"));
+}
+
+TEST(Dataset, fromJsonCreatesEmptyDatasetWithoutVariablesOrHeaders) {
+  // "variables": [] with no headers is schema-valid and creates an empty
+  // (rank-0 domain) dataset.
+  const std::string base_path = "zarrs/to_json_empty_dataset";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "empty_dataset",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": []
+  })");
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  EXPECT_TRUE(ds.variables.get_iterable_accessor().empty());
+  EXPECT_TRUE(ds.header_variables.get_iterable_accessor().empty());
+  EXPECT_EQ(ds.domain.rank(), 0);
+
+  auto jsonRes = ds.to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+  EXPECT_EQ(creation_json.at("variables"), nlohmann::json::array());
+  EXPECT_FALSE(creation_json.contains("headerVariables"));
+
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(Dataset, fromJsonTreatsEmptyHeaderVariablesArrayAsAbsent) {
+  // "headerVariables": [] (key present, empty) behaves exactly like an
+  // absent key: valid schema, empty collections, and no key in to_json().
+  const std::string base_path = "zarrs/to_json_empty_header_variables";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "empty_header_variables",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": []
+  })");
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  EXPECT_TRUE(ds.variables.get_iterable_accessor().empty());
+  EXPECT_TRUE(ds.header_variables.get_iterable_accessor().empty());
+
+  auto jsonRes = ds.to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  EXPECT_FALSE(jsonRes.value().contains("headerVariables"));
+
+  std::filesystem::remove_all(base_path);
 }
 
 }  // namespace

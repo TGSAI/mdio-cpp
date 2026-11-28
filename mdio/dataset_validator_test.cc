@@ -900,4 +900,121 @@ TEST(Validate, valid) {
 // TODO(BrianMichell): Validate that the shapes are all valid
 // TODO(BrianMichell): Return a list of Variable specs + metadata
 
+namespace {
+
+/**
+ * @brief A minimal schema-valid spec with an empty variables list, ready to
+ * carry a headerVariables entry for the header-variable schema tests.
+ */
+nlohmann::json HeaderVariablesBaseSpec() {
+  return nlohmann::json::parse(R"(
+    {
+      "metadata": {
+        "name": "campos_3d",
+        "apiVersion": "1.0.0",
+        "createdOn": "2023-12-12T15:02:06.413469-06:00"
+      },
+      "variables": []
+    }
+  )");
+}
+
+nlohmann::json ValidHeaderEntry() {
+  return nlohmann::json::parse(R"(
+    {
+      "name": "segy_file_header",
+      "dataType": "U32",
+      "dimensions": [],
+      "metadata": {
+        "attributes": {"textHeader": "C01 EXAMPLE"}
+      }
+    }
+  )");
+}
+
+}  // namespace
+
+TEST(Schema, headerVariablesOptional) {
+  // The key is optional: absent passes.
+  nlohmann::json without = HeaderVariablesBaseSpec();
+  EXPECT_TRUE(validate_schema(without).ok()) << validate_schema(without);
+
+  // Present and non-empty passes.
+  nlohmann::json with = HeaderVariablesBaseSpec();
+  with["headerVariables"] = nlohmann::json::array({ValidHeaderEntry()});
+  EXPECT_TRUE(validate_schema(with).ok()) << validate_schema(with);
+
+  // Present and empty passes (behaves like absent downstream).
+  nlohmann::json empty = HeaderVariablesBaseSpec();
+  empty["headerVariables"] = nlohmann::json::array();
+  EXPECT_TRUE(validate_schema(empty).ok()) << validate_schema(empty);
+
+  // Also valid alongside a full variables list.
+  nlohmann::json mixed = nlohmann::json::parse(R"(
+    {
+      "metadata": {
+        "name": "campos_3d",
+        "apiVersion": "1.0.0",
+        "createdOn": "2023-12-12T15:02:06.413469-06:00"
+      },
+      "variables": [
+        {
+          "name": "image",
+          "dataType": "float32",
+          "dimensions": [{"name": "inline", "size": 256}]
+        }
+      ],
+      "headerVariables": [
+        {
+          "name": "segy_file_header",
+          "dataType": "V240",
+          "dimensions": ["inline"]
+        }
+      ]
+    }
+  )");
+  EXPECT_TRUE(validate_schema(mixed).ok()) << validate_schema(mixed);
+}
+
+TEST(Schema, rejectsHeaderVariablesWithDisallowedKeys) {
+  // additionalProperties: false on the entry rejects store-only vocabulary.
+  for (const std::string& key :
+       {"chunks", "compressor", "kvstore", "driver", "_mdio_header_only",
+        "coordinates", "chunkGrid", "unknownKey"}) {
+    nlohmann::json spec = HeaderVariablesBaseSpec();
+    nlohmann::json entry = ValidHeaderEntry();
+    entry[key] = nlohmann::json::object();
+    spec["headerVariables"] = nlohmann::json::array({entry});
+    auto status = validate_schema(spec);
+    EXPECT_FALSE(status.ok()) << key;
+  }
+
+  // additionalProperties: false on metadata rejects non-attributes keys.
+  nlohmann::json spec = HeaderVariablesBaseSpec();
+  nlohmann::json entry = ValidHeaderEntry();
+  entry["metadata"]["chunkGrid"] = nlohmann::json::object();
+  spec["headerVariables"] = nlohmann::json::array({entry});
+  EXPECT_FALSE(validate_schema(spec).ok());
+}
+
+TEST(Schema, rejectsHeaderVariablesWithNumericDataType) {
+  // The header dataType is the strict form (V240 enum + U/S pattern);
+  // openable numeric dtypes are rejected at the schema level.
+  nlohmann::json spec = HeaderVariablesBaseSpec();
+  nlohmann::json entry = ValidHeaderEntry();
+  entry["dataType"] = "float32";
+  spec["headerVariables"] = nlohmann::json::array({entry});
+  EXPECT_FALSE(validate_schema(spec).ok());
+}
+
+TEST(Schema, rejectsHeaderVariablesWithObjectFormDimensions) {
+  // Header dimensions accept string labels and [] only.
+  nlohmann::json spec = HeaderVariablesBaseSpec();
+  nlohmann::json entry = ValidHeaderEntry();
+  entry["dimensions"] =
+      nlohmann::json::array({{{"name", "inline"}, {"size", 256}}});
+  spec["headerVariables"] = nlohmann::json::array({entry});
+  EXPECT_FALSE(validate_schema(spec).ok());
+}
+
 }  // namespace
