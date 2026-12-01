@@ -531,20 +531,33 @@ Future<Variable<T, R, M>> CreateVariable(const nlohmann::json& json_spec,
       tensorstore::MapFutureValue(tensorstore::InlineExecutor{}, publish, spec,
                                   isCloudStoreRF, handled_store);
 
-  // wait for the variable to be created and the zattrs to be written.
-  auto all_done_future =
-      tensorstore::WaitAllFuture(variable_future, write_metadata_future);
+  // Wait for the variable to be created and the zattrs to be written. The
+  // settle-all barrier keeps this future unresolved until BOTH writers have
+  // settled, even when one of them fails, so the caller never resumes while a
+  // metadata write is still in flight. WaitAllFuture (first-error policy)
+  // would resolve on the variable's own failure while the sibling attribute
+  // write is still running.
+  auto all_done_future = WaitAllSettled(std::vector<tensorstore::AnyFuture>{
+      variable_future, write_metadata_future});
 
   auto pair = tensorstore::PromiseFuturePair<Variable<T, R, M>>::Make();
   all_done_future.ExecuteWhenReady(
-      [promise = pair.promise, variable_future = std::move(variable_future)](
-          tensorstore::ReadyFuture<void> readyFut) {
-        auto ready_result = readyFut.result();
-        if (!ready_result.ok()) {
-          promise.SetResult(CheckMissingDriverStatus(ready_result.status()));
-        } else {
-          promise.SetResult(variable_future.result());
+      [promise = pair.promise, variable_future,
+       write_metadata_future](tensorstore::ReadyFuture<void> /*readyFut*/) {
+        // Root-first priority: the variable's own creation failure is
+        // reported even when the sibling attribute write failed earlier in
+        // time. Both reads sit behind the settled barrier, so neither blocks.
+        auto variable_result = variable_future.result();
+        if (!variable_result.ok()) {
+          promise.SetResult(CheckMissingDriverStatus(variable_result.status()));
+          return;
         }
+        auto metadata_status = write_metadata_future.status();
+        if (!metadata_status.ok()) {
+          promise.SetResult(CheckMissingDriverStatus(metadata_status));
+          return;
+        }
+        promise.SetResult(variable_result);
       });
 
   return pair.future;

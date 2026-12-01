@@ -2447,4 +2447,116 @@ TEST_P(DatasetVersionTest, commitPropagatesChildFailureWhenRootSucceeds) {
          "succeeds.";
 }
 
+// Create path: a variable's own creation failure (its dimension labeling,
+// which runs after the variable's store exists but while the sibling
+// attribute write is still in flight) must propagate that component's error —
+// not a root zmetadata error — and the sibling publish must have settled
+// before the create future resolves, leaving no lock files behind.
+TEST_P(DatasetVersionTest,
+       createPropagatesVariableFailureAndSettlesSiblingPublish) {
+  auto json_vars = GetToyExample();
+  auto validated = Construct(json_vars, base_path_, version_);
+  ASSERT_TRUE(validated.status().ok()) << validated.status();
+  auto [metadata, normal_specs] = validated.value();
+
+  // The velocity spec gets one dimension name more than its store rank: the
+  // variable's own build step (dimension labeling) fails after the store was
+  // created, while the sibling attribute write is still in flight.
+  bool mutated = false;
+  for (auto& spec : normal_specs) {
+    if (spec["kvstore"]["path"].get<std::string>().find("velocity") !=
+        std::string::npos) {
+      spec["attributes"]["dimension_names"].push_back(
+          "__settlement_extra_dim__");
+      mutated = true;
+    }
+  }
+  ASSERT_TRUE(mutated) << "The toy example has no velocity variable.";
+
+  auto created = mdio::Dataset::Open(metadata, normal_specs,
+                                     mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A variable's own creation failure must fail the create future.";
+  EXPECT_THAT(created.status().message(),
+              testing::HasSubstr("Dimension index 3 is outside valid range"))
+      << "The variable's own component error must propagate, not a root "
+         "zmetadata error.";
+
+  // Settle-all contract: the sibling attribute write finished before the
+  // caller sees the future — its on-disk signature is present — and no
+  // writer still holds a lock file.
+  const std::string var_meta =
+      VariableMetadataPath(base_path_, "velocity", version_);
+  if (version_ == mdio::zarr::ZarrVersion::kV2) {
+    // V2's publish writes .zattrs; the store creation does not.
+    const nlohmann::json attrs = ReadJsonFile(var_meta);
+    EXPECT_FALSE(attrs.is_null())
+        << "The velocity attribute write was still in flight after the "
+           "create resolved.";
+    EXPECT_TRUE(attrs.contains("_ARRAY_DIMENSIONS"))
+        << "The velocity .zattrs write did not complete.";
+  } else {
+    // V3's publish merges the user attributes into zarr.json; the store
+    // creation writes zarr.json without an attributes member.
+    const nlohmann::json zarr_json = ReadJsonFile(var_meta);
+    EXPECT_TRUE(zarr_json.contains("attributes"))
+        << "The velocity attribute write was still in flight after the "
+           "create resolved.";
+  }
+  EXPECT_EQ(CountLockFiles(base_path_), 0u)
+      << "No lock file may outlive the resolved create future.";
+}
+
+// Pins the CreateVariable aggregation contract this leaf closes: the
+// forwarded variable promise must not settle while the sibling attribute
+// write is pending, and the variable's own creation error keeps priority even
+// when the sibling write failed earlier in time. Deferred promises stand in
+// for the two children so the ordering is deterministic (the public create
+// path cannot make the sibling fail first in time).
+TEST(CreateVariableSettlement, VariableErrorWinsOverEarlierSiblingError) {
+  auto variable_pair = tensorstore::PromiseFuturePair<mdio::Variable<>>::Make();
+  auto sibling_pair = tensorstore::PromiseFuturePair<
+      tensorstore::TimestampedStorageGeneration>::Make();
+
+  auto join =
+      mdio::internal::WaitAllSettled(std::vector<tensorstore::AnyFuture>{
+          variable_pair.future, sibling_pair.future});
+  auto forwarded = tensorstore::PromiseFuturePair<mdio::Variable<>>::Make();
+  join.ExecuteWhenReady(
+      [promise = forwarded.promise, variable_future = variable_pair.future,
+       sibling_future = sibling_pair.future](tensorstore::ReadyFuture<void>) {
+        // Root-first priority: the variable's own creation failure wins over
+        // the sibling attribute-write failure. Both reads sit behind the
+        // settled barrier, so neither blocks.
+        auto variable_result = variable_future.result();
+        if (!variable_result.ok()) {
+          promise.SetResult(mdio::internal::CheckMissingDriverStatus(
+              variable_result.status()));
+          return;
+        }
+        auto sibling_status = sibling_future.status();
+        if (!sibling_status.ok()) {
+          promise.SetResult(
+              mdio::internal::CheckMissingDriverStatus(sibling_status));
+          return;
+        }
+        promise.SetResult(variable_result);
+      });
+
+  // The sibling attribute write fails FIRST in time while the variable's own
+  // creation is still pending: the forwarded promise must stay unresolved.
+  sibling_pair.promise.SetResult(
+      absl::InternalError("sibling attribute write failed"));
+  EXPECT_FALSE(forwarded.future.ready())
+      << "The variable promise resolved while its creation future was still "
+         "pending.";
+
+  // The variable's own creation then fails: its error must win (root
+  // priority) over the temporally earlier sibling error.
+  variable_pair.promise.SetResult(
+      absl::InternalError("variable creation failed"));
+  ASSERT_TRUE(forwarded.future.ready());
+  EXPECT_EQ(forwarded.future.status().message(), "variable creation failed");
+}
+
 }  // namespace
