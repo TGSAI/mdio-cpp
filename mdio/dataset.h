@@ -38,6 +38,7 @@
 #include "absl/strings/str_join.h"
 #include "mdio/dataset_factory.h"
 #include "mdio/header_variable.h"
+#include "mdio/impl.h"
 #include "mdio/variable.h"
 #include "mdio/variable_collection.h"
 #include "mdio/zarr/zarr.h"
@@ -1043,6 +1044,10 @@ class Dataset {
     std::vector<Future<mdio::Variable<>>> variables;
     std::vector<tensorstore::Promise<void>> promises;
     std::vector<tensorstore::AnyFuture> futures;
+    // The root zmetadata write is part of the barrier and its result is
+    // checked explicitly below: a root failure must fail the Open future
+    // instead of resolving a Dataset over a store whose creation failed.
+    tensorstore::Future<void> zmetadata_future;
     for (const auto& json : normal_specs) {
       auto pair = tensorstore::PromiseFuturePair<void>::Make();
 
@@ -1064,22 +1069,21 @@ class Dataset {
 
     // here we have to publish the zmetadata ...
     if (do_create) {
-      futures.push_back(
-          mdio::internal::write_zmetadata(metadata, json_variables, context));
+      zmetadata_future =
+          mdio::internal::write_zmetadata(metadata, json_variables, context);
+      futures.push_back(zmetadata_future);
     }
 
-    if (futures.empty()) {
-      futures.push_back(tensorstore::MakeReadyFuture());
-    }
-
-    // ready when everything's available ...
-    auto all_done_future = tensorstore::WaitAllFuture(futures);
+    // Ready only when every writer has settled (success or error), not on
+    // the first error — writers started for this operation must be finished
+    // before the caller sees the Open future.
+    auto all_done_future = mdio::internal::WaitAllSettled(std::move(futures));
 
     auto pair = tensorstore::PromiseFuturePair<Dataset>::Make();
     all_done_future.ExecuteWhenReady(
         [promise = std::move(pair.promise), variables = std::move(variables),
-         header_collection = std::move(header_collection), metadata,
-         context](tensorstore::ReadyFuture<void> readyFut) {
+         header_collection = std::move(header_collection), metadata, context,
+         do_create, zmetadata_future](tensorstore::ReadyFuture<void> readyFut) {
           if (metadata.contains("api_version") &&
               !metadata.contains("apiVersion")) {
             promise.SetResult(
@@ -1088,6 +1092,15 @@ class Dataset {
                                  metadata["api_version"].get<std::string>() +
                                  " but expected v1"));
             return;
+          }
+          if (do_create) {
+            // All constituent writes have settled (the barrier above), so
+            // this status read never blocks. The root write's failure takes
+            // priority over variable outcomes because it is checked first.
+            if (!zmetadata_future.status().ok()) {
+              promise.SetResult(zmetadata_future.status());
+              return;
+            }
           }
           mdio::VariableCollection collection;
           mdio::coordinate_map coords;
@@ -1429,15 +1442,28 @@ class Dataset {
       futures.push_back(std::move(pair.future));
     }
 
+    // The root zmetadata write is part of the barrier and its result is
+    // checked explicitly below: a root failure must fail the commit instead
+    // of silently reporting success.
     futures.push_back(zmetadata_future);
 
-    auto all_done_future = tensorstore::WaitAllFuture(futures);
+    // Ready only when every writer has settled (success or error), not on
+    // the first error — writers started for this commit must be finished
+    // before the caller sees the commit future.
+    auto all_done_future = mdio::internal::WaitAllSettled(std::move(futures));
 
     auto pair = tensorstore::PromiseFuturePair<void>::Make();
     all_done_future.ExecuteWhenReady(
         [promise = std::move(pair.promise),
-         updates = std::move(variableFutures)](
-            tensorstore::ReadyFuture<void> readyFut) {
+         updates = std::move(variableFutures),
+         zmetadata_future](tensorstore::ReadyFuture<void> readyFut) {
+          // All constituent writes have settled (the barrier above), so these
+          // status reads never block. The root write's failure takes priority
+          // because it is checked before the update results.
+          if (!zmetadata_future.status().ok()) {
+            promise.SetResult(zmetadata_future.status());
+            return;
+          }
           for (const auto& update : updates) {
             auto _update = update.result();
             if (!_update.ok()) {

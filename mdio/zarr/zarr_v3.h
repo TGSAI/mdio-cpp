@@ -417,8 +417,10 @@ inline Future<void> WriteMetadata(
       },
       kvs_future);
 
-  // Collect all write futures
-  std::vector<tensorstore::AnyFuture> write_futures;
+  // Collect all write futures. The root group write takes slot 0 so the
+  // settle-all barrier reports its failure first when several writes fail.
+  std::vector<tensorstore::Future<tensorstore::TimestampedStorageGeneration>>
+      write_futures;
   write_futures.push_back(root_future);
 
   // TensorStore writes numeric arrays, but metadata-only arrays are never
@@ -449,7 +451,10 @@ inline Future<void> WriteMetadata(
     write_futures.push_back(header_future);
   }
 
-  return tensorstore::WaitAllFuture(write_futures);
+  // Resolve only when every write has settled (success or error): writers
+  // started here must be finished before the caller sees this future. The
+  // typed barrier reports the first error in input order (root first).
+  return mdio::internal::WaitAllSettled(std::move(write_futures));
 }
 
 // ============================================================================

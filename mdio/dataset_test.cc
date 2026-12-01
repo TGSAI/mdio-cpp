@@ -2149,4 +2149,302 @@ TEST_P(DatasetVersionTest, toJsonWithoutHeaderVariablesEmitsNoWarning) {
   ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
 }
 
+// ============================================================================
+// Metadata write settlement — fault injection at the root/child write seams
+// ============================================================================
+
+// Counts regular files carrying the tensorstore file-driver lock suffix under
+// a store root. Lock files must never outlive a resolved Dataset future.
+std::size_t CountLockFiles(const std::string& base_path) {
+  std::size_t count = 0;
+  const std::string kLockSuffix = ".__lock";
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(base_path)) {
+    const std::string name = entry.path().filename().string();
+    if (entry.is_regular_file() && name.size() > kLockSuffix.size() &&
+        name.compare(name.size() - kLockSuffix.size(), kLockSuffix.size(),
+                     kLockSuffix) == 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// Reads and parses a JSON file; a null json means absent or unparseable.
+nlohmann::json ReadJsonFile(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.good()) {
+    return nlohmann::json();
+  }
+  auto parsed = nlohmann::json::parse(file, nullptr, false);
+  if (parsed.is_discarded()) {
+    return nlohmann::json();
+  }
+  return parsed;
+}
+
+// The metadata file a child publish writes for the given version: V3 arrays
+// carry zarr.json, V2 arrays carry .zattrs.
+std::string VariableMetadataPath(const std::string& base_path,
+                                 const std::string& variable_name,
+                                 mdio::zarr::ZarrVersion version) {
+  return version == mdio::zarr::ZarrVersion::kV3
+             ? base_path + "/" + variable_name + "/zarr.json"
+             : base_path + "/" + variable_name + "/.zattrs";
+}
+
+// Builds a header-variable spec shaped for the parametrized zarr version
+// (V2 consolidated metadata consumes _mdio_zarray/_mdio_zattrs verbatim,
+// V3 persists the child zarr.json from _mdio_array_metadata).
+nlohmann::json MakeHeaderSpec(const std::string& base_path,
+                              mdio::zarr::ZarrVersion version) {
+  const std::string var_path = base_path + "/segy_file_header";
+  nlohmann::json spec;
+  spec["_mdio_header_only"] = true;
+  spec["driver"] = version == mdio::zarr::ZarrVersion::kV3 ? "zarr3" : "zarr";
+  spec["kvstore"] = {{"driver", "file"}, {"path", var_path}};
+  if (version == mdio::zarr::ZarrVersion::kV2) {
+    spec["_mdio_zarray"] = {{"shape", nlohmann::json::array()},
+                            {"dtype", "<U40"}};
+    spec["_mdio_zattrs"] = {{"textHeader", "C01 EXAMPLE"}};
+  } else {
+    spec["_mdio_array_metadata"] = {
+        {"shape", nlohmann::json::array()},
+        {"data_type",
+         {{"name", "fixed_length_utf32"},
+          {"configuration", {{"length_bytes", 4}}}}},
+        {"attributes", {{"textHeader", "C01 EXAMPLE"}}}};
+  }
+  return spec;
+}
+
+// Turns the root metadata file of a store into a directory so the kvstore
+// write of that file fails with EISDIR at the rename seam.
+void FaultRootMetadataPath(const std::string& base_path,
+                           mdio::zarr::ZarrVersion version) {
+  const std::string root_file = version == mdio::zarr::ZarrVersion::kV3
+                                    ? base_path + "/zarr.json"
+                                    : base_path + "/.zmetadata";
+  if (std::filesystem::exists(root_file)) {
+    ASSERT_TRUE(std::filesystem::remove(root_file));
+  }
+  ASSERT_TRUE(std::filesystem::create_directory(root_file));
+}
+
+// Documents the tensorstore primitive the settlement defect came from:
+// WaitAllFuture resolves on the FIRST error while a sibling input is still
+// pending (LinkError / PropagateFirstErrorPolicy in the pinned dependency).
+// Product code must not rely on it for all-settled semantics.
+TEST(WaitAllFutureWitness, FirstErrorResolvesBeforeSiblingSettles) {
+  auto error_pair = tensorstore::PromiseFuturePair<void>::Make();
+  auto pending_pair = tensorstore::PromiseFuturePair<void>::Make();
+  error_pair.promise.SetResult(absl::InternalError("injected root failure"));
+
+  auto witness =
+      tensorstore::WaitAllFuture(error_pair.future, pending_pair.future);
+  EXPECT_TRUE(witness.ready())
+      << "WaitAllFuture resolved on the first error while a sibling was "
+         "still pending (documented first-error semantics).";
+  EXPECT_FALSE(pending_pair.future.ready());
+
+  pending_pair.promise.SetResult(absl::OkStatus());
+  EXPECT_TRUE(pending_pair.future.ready());
+  EXPECT_FALSE(witness.status().ok());
+}
+
+// The settle-all barrier stays unresolved while any input is pending, even
+// when another input already carries an error.
+TEST(WaitAllSettled, ResolvesOnlyAfterEveryInputSettles) {
+  auto settled_pair = tensorstore::PromiseFuturePair<void>::Make();
+  auto pending_pair = tensorstore::PromiseFuturePair<void>::Make();
+  settled_pair.promise.SetResult(absl::InternalError("injected failure"));
+
+  std::vector<tensorstore::AnyFuture> inputs;
+  inputs.push_back(settled_pair.future);
+  inputs.push_back(pending_pair.future);
+  auto barrier = mdio::internal::WaitAllSettled(std::move(inputs));
+
+  EXPECT_FALSE(barrier.ready())
+      << "The barrier resolved while an input was still pending.";
+  pending_pair.promise.SetResult(absl::OkStatus());
+  EXPECT_TRUE(barrier.ready());
+  EXPECT_FALSE(barrier.status().ok());
+  EXPECT_EQ(barrier.status().message(), "injected failure");
+}
+
+// An empty barrier is immediately ready with a success result.
+TEST(WaitAllSettled, EmptyVectorIsImmediatelyReady) {
+  std::vector<tensorstore::AnyFuture> inputs;
+  auto barrier = mdio::internal::WaitAllSettled(std::move(inputs));
+  EXPECT_TRUE(barrier.ready());
+  EXPECT_TRUE(barrier.status().ok());
+}
+
+// The typed barrier collects per-input statuses and reports the first error
+// in INPUT order: a root error wins over an earlier child error, and the
+// barrier stays unresolved until the pending root input settles.
+TEST(WaitAllSettled, TypedVariantReportsRootErrorOverEarlierChildError) {
+  auto root_pair = tensorstore::PromiseFuturePair<
+      tensorstore::TimestampedStorageGeneration>::Make();
+  auto child_pair = tensorstore::PromiseFuturePair<
+      tensorstore::TimestampedStorageGeneration>::Make();
+
+  std::vector<tensorstore::Future<tensorstore::TimestampedStorageGeneration>>
+      inputs;
+  inputs.push_back(root_pair.future);
+  inputs.push_back(child_pair.future);
+  auto barrier = mdio::internal::WaitAllSettled(std::move(inputs));
+
+  // The child fails first in time; the barrier must stay pending on the root.
+  child_pair.promise.SetResult(
+      absl::InternalError("child failure (earlier in time)"));
+  EXPECT_FALSE(barrier.ready())
+      << "The barrier resolved while the root input was still pending.";
+
+  root_pair.promise.SetResult(absl::InternalError("root failure"));
+  EXPECT_TRUE(barrier.ready());
+  EXPECT_EQ(barrier.status().message(), "root failure");
+}
+
+// The typed barrier propagates a child error when the root succeeds.
+TEST(WaitAllSettled, TypedVariantPropagatesChildErrorWhenRootSucceeds) {
+  auto root_pair = tensorstore::PromiseFuturePair<
+      tensorstore::TimestampedStorageGeneration>::Make();
+  auto child_pair = tensorstore::PromiseFuturePair<
+      tensorstore::TimestampedStorageGeneration>::Make();
+
+  std::vector<tensorstore::Future<tensorstore::TimestampedStorageGeneration>>
+      inputs;
+  inputs.push_back(root_pair.future);
+  inputs.push_back(child_pair.future);
+  auto barrier = mdio::internal::WaitAllSettled(std::move(inputs));
+
+  root_pair.promise.SetResult(tensorstore::TimestampedStorageGeneration());
+  child_pair.promise.SetResult(absl::InternalError("child failure"));
+  EXPECT_TRUE(barrier.ready());
+  EXPECT_EQ(barrier.status().message(), "child failure");
+}
+
+// Create path: a root metadata write failure must fail the Open future (no
+// silent success), and every writer the create started must have finished
+// before the future resolves — child metadata files on disk, no lock files.
+TEST_P(DatasetVersionTest, createFailsAndSettlesWritersWhenRootWriteFails) {
+  // Dataset::Open with explicit specs (not from_json/Construct, which strips
+  // the header-only markers) so the create also starts the V3 header child
+  // zarr.json write inside WriteMetadata.
+  auto json_vars = GetToyExample();
+  auto validated = Construct(json_vars, base_path_, version_);
+  ASSERT_TRUE(validated.status().ok()) << validated.status();
+  auto [metadata, normal_specs] = validated.value();
+  std::vector<nlohmann::json> specs = normal_specs;
+  specs.push_back(MakeHeaderSpec(base_path_, version_));
+
+  // Fault before create: the root metadata path is a directory, so the root
+  // consolidated/group metadata write fails with EISDIR.
+  std::filesystem::create_directories(base_path_);
+  FaultRootMetadataPath(base_path_, version_);
+
+  auto created =
+      mdio::Dataset::Open(metadata, specs, mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A root metadata write failure must fail the create future.";
+
+  // Settle-all contract: the variables' own metadata writes have finished and
+  // no writer still holds a lock file once the caller sees the future.
+  const std::string var_meta =
+      VariableMetadataPath(base_path_, "velocity", version_);
+  EXPECT_TRUE(std::filesystem::exists(var_meta))
+      << "A variable metadata write was still in flight after the create "
+         "resolved.";
+  if (version_ == mdio::zarr::ZarrVersion::kV3) {
+    // V3 WriteMetadata persists header-only children internally; that write
+    // must have settled too. (V2 consolidated metadata embeds header entries
+    // in .zmetadata and writes no per-variable child files.)
+    EXPECT_TRUE(std::filesystem::exists(
+        VariableMetadataPath(base_path_, "segy_file_header", version_)))
+        << "The header child zarr.json write was still in flight after the "
+           "create resolved.";
+  }
+  EXPECT_EQ(CountLockFiles(base_path_), 0u)
+      << "No lock file may outlive the resolved create future.";
+
+  std::filesystem::remove_all(base_path_);
+}
+
+// Commit path: a root zmetadata write failure must propagate to the caller,
+// the child publish must settle before the commit resolves, and no lock file
+// may outlive the resolved future.
+TEST_P(DatasetVersionTest, commitPropagatesRootFailureAndSettlesChildren) {
+  auto json_vars = GetToyExample();
+  auto validated = Construct(json_vars, base_path_, version_);
+  ASSERT_TRUE(validated.status().ok()) << validated.status();
+  auto [metadata, normal_specs] = validated.value();
+  std::vector<nlohmann::json> specs = normal_specs;
+  specs.push_back(MakeHeaderSpec(base_path_, version_));
+
+  auto dsRes =
+      mdio::Dataset::Open(metadata, specs, mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  auto header = ds.header_variables.at("segy_file_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  nlohmann::json attrs = header.value().GetAttributes();
+  attrs["attributes"]["commitMarker"] = "settlement";
+  ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+
+  FaultRootMetadataPath(base_path_, version_);
+
+  auto commit = ds.CommitMetadata();
+  EXPECT_FALSE(commit.status().ok())
+      << "A root metadata write failure must propagate to the caller.";
+
+  // Settle-all contract: the child publish finished (its marker landed on
+  // disk — failed commits still leave independent child writes in place) and
+  // no writer holds a lock file.
+  const nlohmann::json child = ReadJsonFile(
+      VariableMetadataPath(base_path_, "segy_file_header", version_));
+  ASSERT_FALSE(child.is_null())
+      << "The child publish was still in flight after the commit resolved.";
+  const nlohmann::json& child_attrs =
+      version_ == mdio::zarr::ZarrVersion::kV3 ? child.at("attributes") : child;
+  EXPECT_EQ(child_attrs.at("commitMarker"), "settlement");
+  EXPECT_EQ(CountLockFiles(base_path_), 0u)
+      << "No lock file may outlive the resolved commit future.";
+}
+
+// A child publish failure must still propagate when the root write succeeds
+// (root-first priority must not turn every failure into a root error).
+TEST_P(DatasetVersionTest, commitPropagatesChildFailureWhenRootSucceeds) {
+  auto json_vars = GetToyExample();
+  auto validated = Construct(json_vars, base_path_, version_);
+  ASSERT_TRUE(validated.status().ok()) << validated.status();
+  auto [metadata, normal_specs] = validated.value();
+  std::vector<nlohmann::json> specs = normal_specs;
+  specs.push_back(MakeHeaderSpec(base_path_, version_));
+
+  auto dsRes =
+      mdio::Dataset::Open(metadata, specs, mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  auto header = ds.header_variables.at("segy_file_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  nlohmann::json attrs = header.value().GetAttributes();
+  attrs["attributes"]["commitMarker"] = "child_failure";
+  ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+
+  // Fault the child publish seam: the header variable's own metadata file
+  // becomes a directory while the root metadata file stays writable.
+  const std::string child_meta =
+      VariableMetadataPath(base_path_, "segy_file_header", version_);
+  std::filesystem::remove(child_meta);  // no-op when absent (V2)
+  ASSERT_TRUE(std::filesystem::create_directories(child_meta));
+
+  auto commit = ds.CommitMetadata();
+  EXPECT_FALSE(commit.status().ok())
+      << "A child metadata write failure must propagate when the root write "
+         "succeeds.";
+}
+
 }  // namespace
