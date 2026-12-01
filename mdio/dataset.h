@@ -1700,7 +1700,7 @@ class Dataset {
         }
       }
       nlohmann::json root_dimensions = nlohmann::json::array();
-      std::unordered_set<std::string> emitted;
+      std::unordered_map<std::string, tensorstore::Index> emitted;
       for (const auto& key : header_keys) {
         const auto& header = header_variables.at(key).value();
         auto dimensions_view = header.dimensions();
@@ -1709,12 +1709,48 @@ class Dataset {
         for (; label_it != dimensions_view.labels().end();
              ++label_it, ++shape_it) {
           const std::string label(*label_it);
-          if (label.empty() || declared_by_variables.count(label) > 0 ||
-              emitted.count(label) > 0) {
+          if (label.empty()) {
             continue;
           }
-          emitted.insert(label);
-          root_dimensions.push_back({{"name", label}, {"size", *shape_it}});
+          const tensorstore::Index size = *shape_it;
+          // The catalog resolves ONE size per label on re-input, so every
+          // reference of the same label must agree: a header already
+          // emitted, or an ordinary variable's object-form declaration. A
+          // disagreement would be laundered into the first size seen and
+          // silently reshape the other header on re-creation -- reject it
+          // instead (same conflict rule as MergeRootDimensionCatalog).
+          const auto emitted_it = emitted.find(label);
+          if (emitted_it != emitted.end()) {
+            if (emitted_it->second != size) {
+              return absl::InvalidArgumentError(
+                  "Dimension '" + label +
+                  "' has conflicting header shapes: "
+                  "the root catalog already declares " +
+                  std::to_string(emitted_it->second) + " while header '" +
+                  header.get_variable_name() + "' has shape " +
+                  std::to_string(size) +
+                  "; re-creation would silently "
+                  "reshape the header.");
+            }
+            continue;
+          }
+          const auto declared_it = declared_by_variables.find(label);
+          if (declared_it != declared_by_variables.end()) {
+            if (declared_it->second != size) {
+              return absl::InvalidArgumentError(
+                  "Dimension '" + label +
+                  "' has conflicting sizes: the "
+                  "variables declare " +
+                  std::to_string(declared_it->second) + " while header '" +
+                  header.get_variable_name() + "' has shape " +
+                  std::to_string(size) +
+                  "; re-creation would silently "
+                  "reshape the header.");
+            }
+            continue;
+          }
+          emitted.emplace(label, size);
+          root_dimensions.push_back({{"name", label}, {"size", size}});
         }
       }
       if (!root_dimensions.empty()) {

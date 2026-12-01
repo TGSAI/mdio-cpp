@@ -3142,4 +3142,165 @@ TEST(ToJsonRootDimensions, VariableDeclaredLabelsAreNotDuplicated) {
   std::filesystem::remove_all(base_path);
 }
 
+TEST(ToJsonRootDimensions, ConflictingHeaderShapesShareLabelFails) {
+  // Two shaped headers may share a standalone label only when their shapes
+  // agree. The root catalog emits ONE size per label, so a conflict would
+  // silently reshape the second header on re-creation (from_json resolves
+  // both from the catalog map) -- to_json must reject it instead.
+  const nlohmann::json metadata = {
+      {"name", "hvab_conflicting_shapes"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json header_small = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_conflicting_shapes/a"},
+    "_mdio_array_metadata": {
+      "shape": [2],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  const nlohmann::json header_large = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_conflicting_shapes/b"},
+    "_mdio_array_metadata": {
+      "shape": [3],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C02"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_conflicting_shapes");
+  auto ds = mdio::Dataset::Open(metadata, {header_small, header_large},
+                                mdio::constants::kOpen);
+  ASSERT_TRUE(ds.status().ok()) << ds.status();
+  auto jsonRes = ds.value().to_json();
+  EXPECT_FALSE(jsonRes.status().ok())
+      << "to_json must not launder conflicting header shapes into one root "
+         "size.";
+  if (!jsonRes.status().ok()) {
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("trace"));
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("2"));
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("3"));
+  }
+  std::filesystem::remove_all("zarrs/hvab_conflicting_shapes");
+}
+
+TEST(ToJsonRootDimensions, HeaderShapeConflictingWithVariableSizeFails) {
+  // A header label that an ordinary variable declares in object form is
+  // only catalog-free while the sizes agree; a disagreeing header shape
+  // would be silently reshaped to the variable's size on re-creation. The
+  // conflicting store is foreign by construction: creation rejects the
+  // conflict, so the test edits the on-disk header shape after a
+  // legitimate create and reopens (Open does not cross-check header
+  // shapes).
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_conflicting_variable_size",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {"name": "image", "dataType": "float32",
+       "dimensions": [{"name": "inline", "size": 4}]},
+      {"name": "inline", "dataType": "uint32",
+       "dimensions": [{"name": "inline", "size": 4}]}
+    ],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U16",
+       "dimensions": ["inline"]}
+    ]
+  })");
+  const std::string base_path = "zarrs/hvab_conflicting_variable_size";
+  std::filesystem::remove_all(base_path);
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+
+  // Foreign-store fault: reshape the header child on disk.
+  const std::string child_path = base_path + "/segy_trace_header/zarr.json";
+  nlohmann::json child = ReadJsonFile(child_path);
+  ASSERT_FALSE(child.is_null()) << child_path;
+  ASSERT_EQ(child.at("shape"), nlohmann::json::array({4}));
+  child["shape"] = nlohmann::json::array({9});
+  {
+    std::ofstream child_file(child_path, std::ios::trunc);
+    ASSERT_TRUE(child_file.good());
+    child_file << child.dump(4);
+  }
+
+  auto reopened = mdio::Dataset::Open(base_path, mdio::constants::kOpen);
+  ASSERT_TRUE(reopened.status().ok()) << reopened.status();
+  auto jsonRes = reopened.value().to_json();
+  EXPECT_FALSE(jsonRes.status().ok())
+      << "to_json must not drop a header shape that disagrees with the "
+         "variable-declared size.";
+  if (!jsonRes.status().ok()) {
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("inline"));
+  }
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(ToJsonRootDimensions, SameSizeSharedLabelAcrossHeadersStillEmitsOneEntry) {
+  // The legitimate case: two headers sharing a label with the SAME size
+  // collapse into one root declaration and round-trip unchanged.
+  const nlohmann::json metadata = {
+      {"name", "hvab_same_size_shared"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  nlohmann::json header_small = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_same_size_shared/a"},
+    "_mdio_array_metadata": {
+      "shape": [8],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  nlohmann::json header_large = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_same_size_shared/b"},
+    "_mdio_array_metadata": {
+      "shape": [8],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C02"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_same_size_shared");
+  auto ds = mdio::Dataset::Open(metadata, {header_small, header_large},
+                                mdio::constants::kOpen);
+  ASSERT_TRUE(ds.status().ok()) << ds.status();
+  auto jsonRes = ds.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json expected_dims = nlohmann::json::array();
+  expected_dims.push_back(nlohmann::json{{"name", "trace"}, {"size", 8}});
+  EXPECT_EQ(jsonRes.value().at("dimensions"), expected_dims);
+  // Round-trip: both headers keep their shared-label shape.
+  const std::string copy_path = "zarrs/hvab_same_size_shared_copy";
+  std::filesystem::remove_all(copy_path);
+  nlohmann::json creation_json = jsonRes.value();
+  auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                          mdio::zarr::ZarrVersion::kV3,
+                                          mdio::constants::kCreateClean);
+  ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+  auto copy_json = copyRes.value().to_json();
+  ASSERT_TRUE(copy_json.status().ok()) << copy_json.status();
+  EXPECT_EQ(copy_json.value(), creation_json);
+  std::filesystem::remove_all(copy_path);
+}
+
 }  // namespace
