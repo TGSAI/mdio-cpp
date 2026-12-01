@@ -1158,6 +1158,14 @@ class Dataset {
         [promise = std::move(pair.promise), variables = std::move(variables),
          header_collection = std::move(header_collection), metadata,
          context](tensorstore::ReadyFuture<void> readyFut) {
+          // WaitAllFuture carries the first error of the linked writes (the
+          // root/child metadata write is one of them). A create whose store
+          // write failed must resolve to that error -- never to a Dataset
+          // claiming a creation that did not happen.
+          if (!readyFut.result().ok()) {
+            promise.SetResult(readyFut.result().status());
+            return;
+          }
           if (metadata.contains("api_version") &&
               !metadata.contains("apiVersion")) {
             promise.SetResult(
@@ -1177,7 +1185,7 @@ class Dataset {
             auto _var = fvar.result();
             if (!_var.ok()) {
               promise.SetResult(_var.status());
-              continue;
+              return;
             }
             auto var = _var.value();
 

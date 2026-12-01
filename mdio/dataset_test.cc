@@ -2908,6 +2908,67 @@ TEST(CommitOwnership, RootWriteFailurePropagatesToTheCaller) {
   std::filesystem::remove_all(base_path);
 }
 
+TEST(CreateOwnership, RootWriteFailurePropagatesToTheCaller) {
+  // The create path writes the root metadata through the same WaitAllFuture
+  // the commit path uses: a failing root write must fail the Open future
+  // instead of resolving a Dataset over a store whose creation did not
+  // happen (spec A5 / edge 13, create side).
+  const std::string base_path = "zarrs/hvab_create_root_failure_v3";
+  std::filesystem::remove_all(base_path);
+  ASSERT_TRUE(std::filesystem::create_directory(base_path));
+  // Fault injection at the same seam as the commit test: the root zarr.json
+  // path is a directory, so the kvstore write of the group metadata fails.
+  ASSERT_TRUE(std::filesystem::create_directory(base_path + "/zarr.json"));
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_create_root_failure",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto created =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A create-path root metadata write failure must propagate to the "
+         "caller instead of resolving a Dataset.";
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CreateOwnership, RootWriteFailurePropagatesToTheCallerV2) {
+  // V2 fault: the consolidated .zmetadata write is the root write of the
+  // create path; it must fail the Open future like the V3 root write does
+  // (the error propagation lives in the shared Open continuation).
+  const std::string base_path = "zarrs/hvab_create_root_failure_v2";
+  std::filesystem::remove_all(base_path);
+  ASSERT_TRUE(std::filesystem::create_directory(base_path));
+  ASSERT_TRUE(std::filesystem::create_directory(base_path + "/.zmetadata"));
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_create_root_failure_v2",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto created =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV2,
+                               mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A create-path consolidated metadata write failure must propagate "
+         "to the caller instead of resolving a Dataset.";
+  std::filesystem::remove_all(base_path);
+}
+
 TEST(CommitOwnership, ChildWriteFailurePropagatesToTheCaller) {
   // A missing child zarr.json makes PublishMetadata fail; the commit must
   // surface that failure instead of reporting success.
