@@ -335,8 +335,16 @@ inline Future<void> WriteConsolidatedMetadata(
       },
       kvs_future);
 
-  return tensorstore::WaitAllFuture(zattrs_future, zmetadata_future,
-                                    zgroup_future);
+  // Resolve only when every write has settled (success or error): writers
+  // started here must be finished before the caller sees this future. The
+  // typed barrier reports the first error in input order (the original
+  // .zattrs/.zmetadata/.zgroup ordering).
+  std::vector<tensorstore::Future<tensorstore::TimestampedStorageGeneration>>
+      write_futures;
+  write_futures.push_back(std::move(zattrs_future));
+  write_futures.push_back(std::move(zmetadata_future));
+  write_futures.push_back(std::move(zgroup_future));
+  return mdio::internal::WaitAllSettled(std::move(write_futures));
 }
 
 // ============================================================================

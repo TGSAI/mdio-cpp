@@ -14,8 +14,15 @@
 
 #ifndef MDIO_IMPL_H_
 #define MDIO_IMPL_H_
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "tensorstore/index_space/dimension_identifier.h"
 #include "tensorstore/tensorstore.h"
+#include "tensorstore/util/future.h"
 
 /**
  * MDIO makes extensive use of the Tensorstore library.
@@ -183,6 +190,119 @@ namespace internal {
 constexpr std::size_t kMaxNumSlices = MAX_NUM_SLICES;
 constexpr std::string_view kInertSliceKey =
     "MDIO_INERT_SLICE_KEY_CONSTANT_NO_USE";
+
+/**
+ * @brief Shared settle-all barrier state for WaitAllSettled.
+ *
+ * Each input future settles into its positional status slot and then
+ * decrements a countdown that is pre-initialized with the total input count
+ * BEFORE any callback can register, so an already-ready input (whose callback
+ * fires inline) can never observe a partial count. The last input to settle
+ * resolves the aggregate promise with the FIRST error in input order — the
+ * positional order is the caller's root-first priority, not temporal error
+ * arrival.
+ *
+ * Ownership: the shared_ptr held by every registered callback keeps the
+ * promise alive until every input has settled, outliving the caller's scope.
+ */
+struct SettleAllBarrierState {
+  SettleAllBarrierState(std::size_t num_inputs,
+                        tensorstore::Promise<void> aggregate_promise)
+      : remaining(num_inputs),
+        statuses(num_inputs),
+        promise(std::move(aggregate_promise)) {}
+
+  // Records the settled status of input `slot` and resolves the promise once
+  // every input has settled. The slot is written before the release-decrement;
+  // the final decrement's acquire pairs with every earlier release in the
+  // RMW chain, so the resolving thread observes all slots without a data
+  // race.
+  void Settle(std::size_t slot, absl::Status status) {
+    statuses[slot] = std::move(status);
+    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      absl::Status first_error = absl::OkStatus();
+      for (const auto& settled : statuses) {
+        if (!settled.ok()) {
+          first_error = settled;
+          break;
+        }
+      }
+      promise.SetResult(std::move(first_error));
+    }
+  }
+
+  std::atomic<std::size_t> remaining;
+  std::vector<absl::Status> statuses;
+  tensorstore::Promise<void> promise;
+};
+
+/**
+ * @brief A wait-all barrier that resolves only when EVERY input has settled.
+ *
+ * Unlike tensorstore::WaitAllFuture (LinkError/PropagateFirstErrorPolicy,
+ * which resolves on the first error while siblings are still in flight), this
+ * barrier keeps the aggregate future unresolved until every input future is
+ * ready — success or error. The result is OkStatus, or the first error in
+ * input order when the caller positions the root metadata write first.
+ *
+ * No cancellation, rollback, or error masking is performed: inputs continue
+ * independently, but none may still be running once the returned future
+ * resolves.
+ *
+ * @param futures The futures to wait for (type-erased).
+ * @return A future resolving only after all inputs settled.
+ */
+inline Future<void> WaitAllSettled(
+    std::vector<tensorstore::AnyFuture> futures) {
+  auto pair = tensorstore::PromiseFuturePair<void>::Make();
+  if (futures.empty()) {
+    pair.promise.SetResult(absl::OkStatus());
+    return pair.future;
+  }
+  auto state =
+      std::make_shared<SettleAllBarrierState>(futures.size(), pair.promise);
+  for (std::size_t slot = 0; slot < futures.size(); ++slot) {
+    // The callback fires inline for already-ready inputs; the shared state
+    // keeps the aggregate promise valid until the last input settles.
+    futures[slot].UntypedExecuteWhenReady(
+        [state, slot](tensorstore::AnyFuture ready) {
+          state->Settle(slot, ready.status());
+        });
+  }
+  return pair.future;
+}
+
+/**
+ * @brief Typed settle-all barrier collecting per-input statuses.
+ *
+ * Same all-settled semantics as the AnyFuture overload, with the statuses of
+ * the typed inputs collected into positional slots so the reported error is
+ * the first error in INPUT ORDER (root-first priority), regardless of which
+ * input failed first in time.
+ *
+ * @tparam T The inputs' result type.
+ * @param futures The typed futures to wait for.
+ * @return A future resolving only after all inputs settled, with the first
+ *     in-order error (or OkStatus).
+ */
+template <typename T>
+Future<void> WaitAllSettled(std::vector<tensorstore::Future<T>> futures) {
+  auto pair = tensorstore::PromiseFuturePair<void>::Make();
+  if (futures.empty()) {
+    pair.promise.SetResult(absl::OkStatus());
+    return pair.future;
+  }
+  auto state =
+      std::make_shared<SettleAllBarrierState>(futures.size(), pair.promise);
+  for (std::size_t slot = 0; slot < futures.size(); ++slot) {
+    futures[slot].ExecuteWhenReady(
+        [state, slot](tensorstore::ReadyFuture<T> ready) {
+          state->Settle(slot, ready.status());
+        });
+  }
+  return pair.future;
+}
+
 }  // namespace internal
 
 }  // namespace mdio
