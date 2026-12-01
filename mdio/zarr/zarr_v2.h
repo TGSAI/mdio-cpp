@@ -241,15 +241,29 @@ inline Result<nlohmann::json> BuildHeaderOnlyZarray(
 }
 
 /**
- * @brief Writes the consolidated metadata (.zmetadata) for a dataset.
+ * @brief Writes the consolidated metadata (.zmetadata) under a pre-resolved
+ * store location.
  *
+ * This is the decoupled form of WriteConsolidatedMetadata: the store base
+ * comes from the caller instead of json_variables[0], so a commit whose
+ * every variable is a modified header (empty spec vector) still rewrites
+ * the root .zmetadata / .zattrs / .zgroup files.
+ *
+ * Header-only children additionally get their PHYSICAL per-child files
+ * written here (.zarray / .zattrs), not only the consolidated entries
+ * (triage CPP-3): directory-listing readers (zarr-python without
+ * consolidated metadata, xarray) need the physical files. The physical
+ * content is exactly the consolidated entry content, so create and commit
+ * produce byte-identical stores either way.
+ *
+ * @param location The resolved kvstore location of the DATASET root.
  * @param dataset_metadata The metadata for the dataset.
- * @param json_variables The JSON variables.
+ * @param json_variables The JSON variables (may be empty).
  * @param context Optional TensorStore context for credentials/configuration.
  * @return An `mdio::Future<void>` representing the asynchronous write.
  */
-inline Future<void> WriteConsolidatedMetadata(
-    const ::nlohmann::json& dataset_metadata,
+inline Future<void> WriteConsolidatedMetadataAtLocation(
+    const KvStoreLocation& location, const ::nlohmann::json& dataset_metadata,
     const std::vector<::nlohmann::json>& json_variables,
     tensorstore::Context context = tensorstore::Context::Default()) {
   auto zattrs = dataset_metadata;
@@ -261,8 +275,8 @@ inline Future<void> WriteConsolidatedMetadata(
   zmetadata["metadata"][".zattrs"] = zattrs;
   zmetadata["metadata"][".zgroup"] = zgroup;
 
-  std::string driver =
-      json_variables[0]["kvstore"]["driver"].get<std::string>();
+  // Physical child writes for header-only specs: (key, content) pairs.
+  std::vector<std::pair<std::string, nlohmann::json>> child_writes;
 
   for (const auto& json : json_variables) {
     // Extract variable name from path (last component)
@@ -276,21 +290,100 @@ inline Future<void> WriteConsolidatedMetadata(
     if (json.contains("_mdio_header_only") &&
         json["_mdio_header_only"].is_boolean() &&
         json["_mdio_header_only"].get<bool>()) {
-      MDIO_ASSIGN_OR_RETURN(zmetadata["metadata"][zarray_key],
+      MDIO_ASSIGN_OR_RETURN(const nlohmann::json header_zarray,
                             BuildHeaderOnlyZarray(json, var_name));
+      zmetadata["metadata"][zarray_key] = header_zarray;
+      // CPP-3: persist the physical .zarray alongside the entry. The
+      // physical keys carry a leading separator because the resolved store
+      // base has no trailing slash (same convention as the root writes
+      // below).
+      child_writes.emplace_back("/" + zarray_key, header_zarray);
+      nlohmann::json header_zattrs;
       if (json.contains("attributes")) {
-        zmetadata["metadata"][zattrs_key] = json["attributes"];
+        header_zattrs = json["attributes"];
       } else if (json.contains("_mdio_zattrs")) {
-        zmetadata["metadata"][zattrs_key] = json["_mdio_zattrs"];
+        header_zattrs = json["_mdio_zattrs"];
       } else {
-        zmetadata["metadata"][zattrs_key] = nlohmann::json::object();
+        header_zattrs = nlohmann::json::object();
       }
+      zmetadata["metadata"][zattrs_key] = header_zattrs;
+      // CPP-3: persist the physical .zattrs alongside the entry.
+      child_writes.emplace_back("/" + zattrs_key, header_zattrs);
       continue;
     }
 
     MDIO_ASSIGN_OR_RETURN(zmetadata["metadata"][zarray_key], GetZarray(json));
     zmetadata["metadata"][zattrs_key] = PrepareVariableAttributes(json);
   }
+
+  nlohmann::json kvstore = nlohmann::json::object();
+  kvstore["driver"] = location.driver;
+  // The V2 keys carry a leading separator ("/.zattrs"), so the kvstore path
+  // must NOT end in one: NormalizePathWithSlash's trailing slash (from
+  // ResolveKvStoreLocation) would form an invalid "base//.zattrs" key.
+  kvstore["path"] = NormalizePath(location.path);
+  if (location.driver == "gcs" || location.driver == "s3") {
+    kvstore["bucket"] = location.bucket;
+  }
+
+  auto kvs_future = tensorstore::kvstore::Open(kvstore, context);
+
+  std::vector<tensorstore::AnyFuture> write_futures;
+  write_futures.push_back(tensorstore::MapFutureValue(
+      tensorstore::InlineExecutor{},
+      [zattrs = std::move(zattrs)](const tensorstore::KvStore& kvs) {
+        return tensorstore::kvstore::Write(kvs, "/.zattrs",
+                                           absl::Cord(zattrs.dump(4)));
+      },
+      kvs_future));
+
+  write_futures.push_back(tensorstore::MapFutureValue(
+      tensorstore::InlineExecutor{},
+      [zmetadata = std::move(zmetadata)](const tensorstore::KvStore& kvs) {
+        return tensorstore::kvstore::Write(kvs, "/.zmetadata",
+                                           absl::Cord(zmetadata.dump(4)));
+      },
+      kvs_future));
+
+  write_futures.push_back(tensorstore::MapFutureValue(
+      tensorstore::InlineExecutor{},
+      [zgroup = std::move(zgroup)](const tensorstore::KvStore& kvs) {
+        return tensorstore::kvstore::Write(kvs, "/.zgroup",
+                                           absl::Cord(zgroup.dump(4)));
+      },
+      kvs_future));
+
+  for (auto& [key, content] : child_writes) {
+    write_futures.push_back(tensorstore::MapFutureValue(
+        tensorstore::InlineExecutor{},
+        [key, content](const tensorstore::KvStore& kvs) {
+          return tensorstore::kvstore::Write(kvs, key,
+                                             absl::Cord(content.dump(4)));
+        },
+        kvs_future));
+  }
+
+  return tensorstore::WaitAllFuture(write_futures);
+}
+
+/**
+ * @brief Writes the consolidated metadata (.zmetadata) for a dataset.
+ *
+ * The store base and driver are derived from json_variables[0]; the
+ * explicit-location overload (WriteConsolidatedMetadataAtLocation) is the
+ * decoupled form used when no leading variable spec exists.
+ *
+ * @param dataset_metadata The metadata for the dataset.
+ * @param json_variables The JSON variables.
+ * @param context Optional TensorStore context for credentials/configuration.
+ * @return An `mdio::Future<void>` representing the asynchronous write.
+ */
+inline Future<void> WriteConsolidatedMetadata(
+    const ::nlohmann::json& dataset_metadata,
+    const std::vector<::nlohmann::json>& json_variables,
+    tensorstore::Context context = tensorstore::Context::Default()) {
+  std::string driver =
+      json_variables[0]["kvstore"]["driver"].get<std::string>();
 
   // Extract base path by removing the last component (variable name)
   std::vector<std::string> file_parts = absl::StrSplit(
@@ -301,43 +394,14 @@ inline Future<void> WriteConsolidatedMetadata(
           0, json_variables[0]["kvstore"]["path"].get<std::string>().size() -
                  toRemove - 1);
 
-  nlohmann::json kvstore = nlohmann::json::object();
-  kvstore["driver"] = driver;
-  kvstore["path"] = basePath;
-
+  std::string bucket;
   if (driver == "gcs" || driver == "s3") {
-    kvstore["bucket"] =
-        json_variables[0]["kvstore"]["bucket"].get<std::string>();
+    bucket = json_variables[0]["kvstore"]["bucket"].get<std::string>();
   }
 
-  auto kvs_future = tensorstore::kvstore::Open(kvstore, context);
-
-  auto zattrs_future = tensorstore::MapFutureValue(
-      tensorstore::InlineExecutor{},
-      [zattrs = std::move(zattrs)](const tensorstore::KvStore& kvs) {
-        return tensorstore::kvstore::Write(kvs, "/.zattrs",
-                                           absl::Cord(zattrs.dump(4)));
-      },
-      kvs_future);
-
-  auto zmetadata_future = tensorstore::MapFutureValue(
-      tensorstore::InlineExecutor{},
-      [zmetadata = std::move(zmetadata)](const tensorstore::KvStore& kvs) {
-        return tensorstore::kvstore::Write(kvs, "/.zmetadata",
-                                           absl::Cord(zmetadata.dump(4)));
-      },
-      kvs_future);
-
-  auto zgroup_future = tensorstore::MapFutureValue(
-      tensorstore::InlineExecutor{},
-      [zgroup = std::move(zgroup)](const tensorstore::KvStore& kvs) {
-        return tensorstore::kvstore::Write(kvs, "/.zgroup",
-                                           absl::Cord(zgroup.dump(4)));
-      },
-      kvs_future);
-
-  return tensorstore::WaitAllFuture(zattrs_future, zmetadata_future,
-                                    zgroup_future);
+  return WriteConsolidatedMetadataAtLocation(
+      KvStoreLocation{driver, bucket, basePath}, dataset_metadata,
+      json_variables, context);
 }
 
 // ============================================================================

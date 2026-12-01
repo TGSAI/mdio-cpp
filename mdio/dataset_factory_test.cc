@@ -1131,4 +1131,276 @@ TEST(TransformAttributes, coordinatesExcludeDimensions) {
   EXPECT_EQ(variable["attributes"]["coordinates"], "cdp_x cdp_y");
 }
 
+// ============================================================================
+// C1 — root "dimensions" catalog
+// ============================================================================
+
+/**
+ * @brief Returns a minimal header-only creation spec whose shaped header
+ * references the standalone dimension label "trace".
+ */
+nlohmann::json HeaderOnlySpecWithStandaloneDim() {
+  return nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_root_dims",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {
+        "name": "segy_trace_header",
+        "dataType": "U40",
+        "dimensions": ["trace"],
+        "metadata": {"attributes": {"jobId": 7}}
+      }
+    ],
+    "dimensions": [
+      {"name": "trace", "size": 8}
+    ]
+  })");
+}
+
+TEST(ConstructionRootDimensions, ShapedHeaderOnlyResolvesFromRootCatalog) {
+  // The root catalog declares "trace"; no ordinary variable embeds it. The
+  // shaped header-only entry must Construct successfully.
+  nlohmann::json spec = HeaderOnlySpecWithStandaloneDim();
+  auto res =
+      Construct(spec, "zarrs/hvab_root_dims", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_TRUE(res.status().ok()) << res.status();
+  auto [metadata, specs] = res.value();
+  ASSERT_EQ(specs.size(), 1);
+  // The header's shape resolves to the catalog size, not a zero shape.
+  EXPECT_EQ(specs[0]["_mdio_array_metadata"]["shape"],
+            nlohmann::json::array({8}));
+}
+
+TEST(ConstructionRootDimensions, CatalogMergesWithVariableEmbeddedDims) {
+  // Identical name+size from the catalog and a variable merge into one entry.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_merge",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {
+        "name": "image",
+        "dataType": "float32",
+        "dimensions": [{"name": "inline", "size": 4}]
+      },
+      {
+        "name": "inline",
+        "dataType": "uint32",
+        "dimensions": [{"name": "inline", "size": 4}]
+      }
+    ],
+    "headerVariables": [
+      {
+        "name": "segy_trace_header",
+        "dataType": "U16",
+        "dimensions": ["inline"]
+      }
+    ],
+    "dimensions": [
+      {"name": "inline", "size": 4}
+    ]
+  })");
+  auto res = Construct(spec, "zarrs/hvab_merge", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_TRUE(res.status().ok()) << res.status();
+}
+
+TEST(ConstructionRootDimensions, CatalogConflictWithVariableSizeFails) {
+  // Same label, different size: rejected before any IO. The coordinate
+  // variable keeps the ordinary-variable rules satisfied so the conflict is
+  // what fails.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_conflict",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {
+        "name": "image",
+        "dataType": "float32",
+        "dimensions": [{"name": "inline", "size": 4}]
+      },
+      {
+        "name": "inline",
+        "dataType": "uint32",
+        "dimensions": [{"name": "inline", "size": 4}]
+      }
+    ],
+    "dimensions": [
+      {"name": "inline", "size": 999}
+    ]
+  })");
+  auto res =
+      Construct(spec, "zarrs/hvab_conflict", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(res.status().ok());
+  EXPECT_THAT(res.status().message(), testing::HasSubstr("conflicting"));
+}
+
+// ============================================================================
+// C2 — string-form dimensions resolve explicitly (no implicit zero)
+// ============================================================================
+
+TEST(StringDimensionMapping, RootCatalogFeedsDimensionMap) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "variables": [],
+    "dimensions": [
+      {"name": "trace", "size": 8},
+      {"name": "channel", "size": 3}
+    ]
+  })");
+  auto result = get_dimensions(spec);
+  ASSERT_TRUE(result.status().ok()) << result.status();
+  EXPECT_EQ(result.value().at("trace"), 8);
+  EXPECT_EQ(result.value().at("channel"), 3);
+}
+
+TEST(StringDimensionMapping, UnknownLabelIsAnErrorNotAnImplicitZero) {
+  // A string-form label that nothing registers must produce an actionable
+  // error; the pre-fix behavior silently yields a 0 size via operator[].
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "variables": [
+      {
+        "name": "image",
+        "dataType": "float32",
+        "dimensions": ["ghost"]
+      }
+    ]
+  })");
+  auto result = get_dimensions(spec);
+  ASSERT_FALSE(result.status().ok());
+  EXPECT_THAT(result.status().message(), testing::HasSubstr("ghost"));
+}
+
+TEST(StringDimensionMapping, RootCatalogConflictingSizesFail) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "variables": [],
+    "dimensions": [
+      {"name": "trace", "size": 8},
+      {"name": "trace", "size": 9}
+    ]
+  })");
+  auto result = get_dimensions(spec);
+  ASSERT_FALSE(result.status().ok());
+  EXPECT_THAT(result.status().message(), testing::HasSubstr("conflicting"));
+}
+
+TEST(StringDimensionMapping, RootCatalogRejectsNonPositiveAndNonIntegerSizes) {
+  nlohmann::json nonpositive = nlohmann::json::parse(R"({
+    "variables": [],
+    "dimensions": [{"name": "trace", "size": 0}]
+  })");
+  auto zero_result = get_dimensions(nonpositive);
+  ASSERT_FALSE(zero_result.status().ok());
+
+  nlohmann::json negative = nlohmann::json::parse(R"({
+    "variables": [],
+    "dimensions": [{"name": "trace", "size": -4}]
+  })");
+  auto negative_result = get_dimensions(negative);
+  ASSERT_FALSE(negative_result.status().ok());
+
+  nlohmann::json fractional = nlohmann::json::parse(R"({
+    "variables": [],
+    "dimensions": [{"name": "trace", "size": 2.5}]
+  })");
+  auto fractional_result = get_dimensions(fractional);
+  ASSERT_FALSE(fractional_result.status().ok());
+}
+
+TEST(StringDimensionMapping, TransformShapeDoesNotPolluteTheMap) {
+  // transform_shape must use find(): a direct call with an unknown label
+  // must not insert an implicit 0 into the dimension map.
+  nlohmann::json input = {{"name", "image"}, {"dimensions", {"ghost"}}};
+  nlohmann::json variable = nlohmann::json::object();
+  std::unordered_map<std::string, uint64_t> dimension_map = {{"inline", 4}};
+  transform_shape(input, variable, dimension_map);
+  // The map keeps exactly its pre-call contents (no operator[] pollution).
+  EXPECT_EQ(dimension_map.size(), 1);
+  EXPECT_EQ(dimension_map.count("ghost"), 0);
+}
+// ============================================================================
+// C3 — Construct name validation
+// ============================================================================
+
+TEST(ConstructNameValidation, EmptyHeaderNameFails) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_empty_header",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "", "dataType": "U40", "dimensions": []}
+    ]
+  })");
+  auto res =
+      Construct(spec, "zarrs/hvab_empty_header", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(res.status().ok());
+  EXPECT_THAT(res.status().message(), testing::HasSubstr("non-empty"));
+}
+
+TEST(ConstructNameValidation, EmptyVariableNameFails) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_empty_var",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {"name": "", "dataType": "float32", "dimensions": [{"name": "x", "size": 4}]}
+    ]
+  })");
+  auto res =
+      Construct(spec, "zarrs/hvab_empty_var", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(res.status().ok());
+  EXPECT_THAT(res.status().message(), testing::HasSubstr("non-empty"));
+}
+
+TEST(ConstructNameValidation, DuplicateHeaderNamesFail) {
+  // Regression coverage: two headers with the same name are rejected.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_dup_headers",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": []},
+      {"name": "segy_file_header", "dataType": "U16", "dimensions": []}
+    ]
+  })");
+  auto res =
+      Construct(spec, "zarrs/hvab_dup_headers", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(res.status().ok());
+}
+
+TEST(ConstructNameValidation, CrossKindNameCollisionFails) {
+  // Regression coverage: a header may not shadow an ordinary variable.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_crosskind",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {"name": "image", "dataType": "float32",
+       "dimensions": [{"name": "x", "size": 4}]}
+    ],
+    "headerVariables": [
+      {"name": "image", "dataType": "U40", "dimensions": []}
+    ]
+  })");
+  auto res =
+      Construct(spec, "zarrs/hvab_crosskind", mdio::zarr::ZarrVersion::kV3);
+  ASSERT_FALSE(res.status().ok());
+}
+
 }  // namespace

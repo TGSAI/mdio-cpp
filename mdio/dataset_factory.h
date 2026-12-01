@@ -397,7 +397,9 @@ inline absl::Status transform_compressor(
  * @param dimensionMap A map of dimension names to sizes
  * @return void -- Can only be successful because validation must always pass
  * before this step This presumes that the user does not attempt to use these
- * functions directly
+ * functions directly. get_dimensions() guarantees every label of every
+ * variable is registered before this runs, so lookups use find() and never
+ * insert implicit operator[] zeros into the map.
  */
 inline void transform_shape(
     nlohmann::json& input /*NOLINT*/, nlohmann::json& variable /*NOLINT*/,
@@ -405,11 +407,17 @@ inline void transform_shape(
   nlohmann::json shape = nlohmann::json::array();
   if (input["dimensions"][0].is_object()) {
     for (auto& dimension : input["dimensions"]) {
-      shape.emplace_back(dimensionMap[dimension["name"]]);
+      const auto it = dimensionMap.find(dimension["name"].get<std::string>());
+      if (it != dimensionMap.end()) {
+        shape.emplace_back(it->second);
+      }
     }
   } else {
     for (auto& dimension : input["dimensions"]) {
-      shape.emplace_back(dimensionMap[dimension]);
+      const auto it = dimensionMap.find(dimension.get<std::string>());
+      if (it != dimensionMap.end()) {
+        shape.emplace_back(it->second);
+      }
     }
   }
   variable["metadata"]["shape"] = shape;
@@ -648,14 +656,88 @@ inline tensorstore::Result<nlohmann::json> from_json_to_spec(
 }
 
 /**
+ * @brief Merges the optional root "dimensions" catalog into the dimension
+ * map.
+ *
+ * The catalog declares standalone dimension labels that header variables
+ * reference but no ordinary variable embeds in object form. Entries merge
+ * with the variable-embedded dimensions under the usual rules: an identical
+ * name+size collapses into one entry, and a conflicting size is an error.
+ * Sizes must be positive integers within the kMaxSize bound.
+ * @param spec A Dataset spec
+ * @param dimensions The dimension map accumulated so far (modified in
+ * place)
+ * @return OkStatus, or InvalidArgumentError for a malformed entry, a
+ * non-positive / non-integer size, or a conflicting size.
+ */
+inline absl::Status MergeRootDimensionCatalog(
+    const nlohmann::json& spec,
+    std::unordered_map<std::string, uint64_t>& dimensions /*NOLINT*/) {
+  if (!spec.contains("dimensions")) {
+    return absl::OkStatus();
+  }
+  if (!spec["dimensions"].is_array()) {
+    return absl::InvalidArgumentError(
+        "The root \"dimensions\" catalog must be an array of "
+        "{name, size} objects.");
+  }
+  for (const auto& dimension : spec["dimensions"]) {
+    if (!dimension.is_object() || !dimension.contains("name") ||
+        !dimension["name"].is_string()) {
+      return absl::InvalidArgumentError(
+          "The root \"dimensions\" catalog entries must be objects with a "
+          "string \"name\".");
+    }
+    const std::string name = dimension["name"].get<std::string>();
+    if (name.empty()) {
+      return absl::InvalidArgumentError(
+          "The root \"dimensions\" catalog contains an empty dimension "
+          "name.");
+    }
+    if (!dimension.contains("size") || !dimension["size"].is_number_integer() ||
+        dimension["size"] <= 0) {
+      return absl::InvalidArgumentError(
+          "Root dimension '" + name +
+          "' must declare a positive integer size.");
+    }
+    if (dimension["size"].get<uint64_t>() > mdio::constants::kMaxSize) {
+      return absl::InvalidArgumentError(
+          "Dimension " + dimension["name"].dump() +
+          " exceeds maximum size of " +
+          std::to_string(mdio::constants::kMaxSize));
+    }
+    const uint64_t size = dimension["size"].get<uint64_t>();
+    const auto it = dimensions.find(name);
+    if (it == dimensions.end()) {
+      dimensions[name] = size;
+    } else if (it->second != size) {
+      return absl::InvalidArgumentError("Dimension '" + name +
+                                        "' has conflicting sizes: the root "
+                                        "catalog declares " +
+                                        std::to_string(size) +
+                                        " while the variables declare " +
+                                        std::to_string(it->second) + ".");
+    }
+  }
+  return absl::OkStatus();
+}
+
+/**
  * @brief Accumulates a map of the dimensions in a Dataset and their sizes
  * This function is intended to be an internal helper function for formatting
  * Variable specs It's intended to be used while the Variables are considered to
  * be the same size. This behavior will need to change as MDIO gains
  * functionality
+ *
+ * The map merges two sources: the object-form dimensions embedded by the
+ * ordinary variables and the optional root "dimensions" catalog. Every
+ * string-form dimension label used by an ordinary variable must resolve in
+ * the merged map -- an unresolvable label is an actionable error, never an
+ * implicit zero shape.
+ *
  * @param spec A Dataset spec
- * @return A map of dimension names to sizes or error if the dimensions are not
- * consistently sized
+ * @return A map of dimension names to sizes or error if the dimensions are
+ * not consistently sized or a label is unresolvable
  */
 inline tensorstore::Result<std::unordered_map<std::string, uint64_t>>
 get_dimensions(nlohmann::json& spec /*NOLINT*/) {
@@ -678,6 +760,23 @@ get_dimensions(nlohmann::json& spec /*NOLINT*/) {
                                               " has conflicting sizes");
           }
         }
+      }
+    }
+  }
+  MDIO_RETURN_IF_ERROR(MergeRootDimensionCatalog(spec, dimensions));
+  // String-form labels must resolve explicitly in the merged map.
+  for (auto& variable : spec["variables"]) {
+    if (variable["dimensions"][0].is_object()) {
+      continue;
+    }
+    for (auto& dimension : variable["dimensions"]) {
+      const std::string label = dimension.get<std::string>();
+      if (dimensions.count(label) == 0) {
+        return absl::InvalidArgumentError(
+            "Dimension '" + label + "' of variable '" +
+            variable["name"].get<std::string>() +
+            "' is not registered by the variables or the root dimensions "
+            "catalog; refusing to synthesize a zero-size shape.");
       }
     }
   }
@@ -718,6 +817,28 @@ Construct(nlohmann::json& spec /*NOLINT*/, const std::string& path,
     auto version_result = mdio::zarr::ParseVersion(spec["zarr_version"]);
     if (version_result.ok()) {
       zarr_version = version_result.value();
+    }
+  }
+
+  // A truly empty dataset (no variables and no header variables) has no
+  // store to create; reject it before any IO happens downstream.
+  const bool has_variables =
+      spec.contains("variables") && !spec["variables"].empty();
+  const bool has_headers =
+      spec.contains("headerVariables") && !spec["headerVariables"].empty();
+  if (!has_variables && !has_headers) {
+    return absl::InvalidArgumentError(
+        "Dataset spec has no variables and no headerVariables; refusing to "
+        "create an empty dataset.");
+  }
+
+  // Names must be non-empty strings: an empty name would derive an empty
+  // kvstore path and clobber the dataset root metadata.
+  for (const auto& variable : spec["variables"]) {
+    if (!variable.contains("name") || !variable["name"].is_string() ||
+        variable["name"].get<std::string>().empty()) {
+      return absl::InvalidArgumentError(
+          "Variable name must be a non-empty string.");
     }
   }
 
@@ -768,6 +889,10 @@ Construct(nlohmann::json& spec /*NOLINT*/, const std::string& path,
             "headerVariables entry is missing a string \"name\".");
       }
       const std::string header_name = entry["name"].get<std::string>();
+      if (header_name.empty()) {
+        return absl::InvalidArgumentError(
+            "Header variable name must be a non-empty string.");
+      }
       if (taken_names.count(header_name) > 0) {
         return absl::InvalidArgumentError(
             "Header variable '" + header_name +
@@ -1301,6 +1426,15 @@ inline Result<nlohmann::json> HeaderDataTypeToCreation(
  * @return The on-disk dtype (V2 typestring or V3 data_type object), or an
  *         error when the mapping does not exist.
  */
+/**
+ * @brief The byte length of the "V240" raw-bytes header dtype.
+ *
+ * The creation schema pins the raw_bytes family to exactly 240 bytes (the
+ * SEG-Y trace header size), so the on-disk data_type carries the matching
+ * configuration for zarr-python to parse.
+ */
+constexpr uint64_t kRawBytesLengthBytes = 240;
+
 inline Result<nlohmann::json> HeaderDataTypeFromCreation(
     const std::string& dtype_creation, zarr::ZarrVersion version) {
   auto validated = ValidateHeaderCreationDtype(dtype_creation);
@@ -1324,7 +1458,9 @@ inline Result<nlohmann::json> HeaderDataTypeFromCreation(
         "the fixed_length_ascii configuration yet.");
   }
   if (dtype_creation == "V240") {
-    return nlohmann::json({{"name", "raw_bytes"}});
+    return nlohmann::json(
+        {{"name", "raw_bytes"},
+         {"configuration", {{"length_bytes", kRawBytesLengthBytes}}}});
   }
   // Checked parse: the creation schema pattern admits arbitrarily large
   // counts, so std::stoull would either throw std::out_of_range (uncaught,
@@ -1352,6 +1488,42 @@ inline Result<nlohmann::json> HeaderDataTypeFromCreation(
 }
 
 /**
+ * @brief Resolves the fill value a CREATED header persists for its V3
+ * data_type.
+ *
+ * Parity with mdio-python's `_get_fill_value` and the JSON forms zarr-python
+ * 3.1.3 itself persists (verified by opening created stores with
+ * zarr-python/xarray):
+ *   - fixed_length_utf32 (U<n>): the empty string; zarr-python requires a
+ *     concrete string fill and rejects null on open.
+ *   - raw_bytes (V240): the byte-string fill b"\\x00" * length_bytes,
+ *     which zarr-python persists base64-encoded.
+ *
+ * Created headers only ever carry these two data_type families
+ * (HeaderDataTypeFromCreation produces exactly these), so the fallback for
+ * any other name keeps the schema-legal null of the pre-parity form.
+ */
+inline nlohmann::json CreatedHeaderV3FillValue(
+    const nlohmann::json& data_type) {
+  const std::string name = zarr::v3::GetDataTypeName(data_type);
+  if (name == "fixed_length_utf32") {
+    return nlohmann::json("");
+  }
+  if (name == "raw_bytes") {
+    uint64_t length_bytes = kRawBytesLengthBytes;
+    if (data_type.is_object() && data_type.contains("configuration") &&
+        data_type["configuration"].is_object() &&
+        data_type["configuration"].contains("length_bytes") &&
+        data_type["configuration"]["length_bytes"].is_number_integer()) {
+      length_bytes = data_type["configuration"]["length_bytes"].get<uint64_t>();
+    }
+    return encode_base64(std::string(length_bytes, '\0'));
+  }
+  // Unreachable through the creation path; keep the schema-legal null.
+  return nlohmann::json(nullptr);
+}
+
+/**
  * @brief Builds the complete V3 "zarr.json" metadata for a created header.
  *
  * The create path persists "_mdio_array_metadata" verbatim (zarr_v3.h
@@ -1359,8 +1531,8 @@ inline Result<nlohmann::json> HeaderDataTypeFromCreation(
  * array document, not a minimal stub. Mirrors the on-disk forms the
  * DatasetMetadataOnlyOpenTest fixtures pin. chunks equal the shape (full
  * over-partitioning is the convention for tiny metadata-only arrays) and
- * fill_value is null for both versions (schema-legal; avoids inventing a
- * byte-string encoding for S<n> dtypes).
+ * fill_value follows the mdio-python/zarr-python parity (never null for the
+ * supported U<n>/V240 families).
  */
 inline nlohmann::json BuildCreatedHeaderArrayMetadata(
     const nlohmann::json& shape, const std::vector<std::string>& labels,
@@ -1374,7 +1546,7 @@ inline nlohmann::json BuildCreatedHeaderArrayMetadata(
        {{"name", "regular"}, {"configuration", {{"chunk_shape", shape}}}}},
       {"chunk_key_encoding",
        {{"name", "default"}, {"configuration", {{"separator", "/"}}}}},
-      {"fill_value", nullptr},
+      {"fill_value", CreatedHeaderV3FillValue(data_type)},
       {"codecs", nlohmann::json::array({{{"name", "bytes"}}})},
       {"attributes", attrs}};
   if (!labels.empty()) {
@@ -1384,11 +1556,31 @@ inline nlohmann::json BuildCreatedHeaderArrayMetadata(
 }
 
 /**
+ * @brief Resolves the fill value a CREATED header persists for its V2
+ * numpy typestring.
+ *
+ * The rule set is set_fill_value's (:484): the kScalarFill map plus a
+ * version-dependent bool rule, with everything else null. The U/S string
+ * families are not in the map, so a created V2 header persists the
+ * schema-legal null. This is also what the ecosystem itself persists for
+ * V2 string arrays (xarray's to_zarr writes fill_value null) and the only
+ * form xarray reads back with the correct <Un dtype: a concrete "" fill
+ * makes xarray materialize object/nan (verified against zarr-python 3.1.3
+ * and xarray 2025.10.1). Zarr V2 does not require a fill value, unlike V3,
+ * whose utf32/raw_bytes families carry the concrete parity fills.
+ */
+inline nlohmann::json CreatedHeaderV2FillValue(const std::string& typestr) {
+  (void)typestr;
+  return nlohmann::json(nullptr);
+}
+
+/**
  * @brief Builds the complete V2 ".zarray" metadata for a created header.
  *
  * The V2 create path persists "_mdio_zarray" verbatim (zarr_v2.h
  * BuildHeaderOnlyZarray passes it through; GetZarray rejects string dtypes),
- * so the blob must be a complete, valid V2 .zarray document.
+ * so the blob must be a complete, valid V2 .zarray document with the
+ * mdio-python parity fill (never an ad-hoc null for the U/S families).
  */
 inline nlohmann::json BuildCreatedHeaderZarray(const nlohmann::json& shape,
                                                const std::string& dtype) {
@@ -1397,7 +1589,7 @@ inline nlohmann::json BuildCreatedHeaderZarray(const nlohmann::json& shape,
           {"chunks", shape},
           {"dtype", dtype},
           {"compressor", nullptr},
-          {"fill_value", nullptr},
+          {"fill_value", CreatedHeaderV2FillValue(dtype)},
           {"order", "C"},
           {"filters", nullptr},
           {"dimension_separator", "/"}};
@@ -1451,7 +1643,8 @@ inline tensorstore::Result<nlohmann::json> HeaderSpecFromCreation(
     if (it == dimensionMap.end()) {
       return absl::InvalidArgumentError(
           "Header variable '" + name + "' references dimension '" + label +
-          "' which is not registered by the dataset variables.");
+          "' which is not registered by the dataset variables or the root "
+          "dimensions catalog.");
     }
     shape.push_back(it->second);
   }

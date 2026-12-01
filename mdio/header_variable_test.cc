@@ -554,11 +554,13 @@ TEST(HeaderDataTypeTest, V3CreationDtypeRoundTrips) {
             nlohmann::json({{"name", "fixed_length_utf32"},
                             {"configuration", {{"length_bytes", 128}}}}));
 
-  // raw_bytes <-> V240.
+  // raw_bytes <-> V240. The creation form carries the 240-byte
+  // configuration so zarr-python parses the data_type (spec A1).
   EXPECT_EQ(to_creation("raw_bytes", mdio::zarr::ZarrVersion::kV3).value(),
             nlohmann::json("V240"));
   EXPECT_EQ(from_creation("V240", mdio::zarr::ZarrVersion::kV3).value(),
-            nlohmann::json({{"name", "raw_bytes"}}));
+            nlohmann::json({{"name", "raw_bytes"},
+                            {"configuration", {{"length_bytes", 240}}}}));
 }
 
 TEST(HeaderDataTypeTest, UnsupportedDtypesErrorLoudly) {

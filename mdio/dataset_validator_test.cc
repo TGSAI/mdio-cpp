@@ -1017,4 +1017,37 @@ TEST(Schema, rejectsHeaderVariablesWithObjectFormDimensions) {
   EXPECT_FALSE(validate_schema(spec).ok());
 }
 
+TEST(Schema, dimensionsRootCatalog) {
+  // The root "dimensions" catalog is optional and accepts NamedDimension
+  // entries (the same $defs shape the variables embed).
+  nlohmann::json with = HeaderVariablesBaseSpec();
+  with["dimensions"] = nlohmann::json::array(
+      {{{"name", "trace"}, {"size", 8}}, {{"name", "channel"}, {"size", 3}}});
+  EXPECT_TRUE(validate_schema(with).ok()) << validate_schema(with);
+
+  // Empty catalog is schema-legal (Construct decides whether it means
+  // anything).
+  nlohmann::json empty = HeaderVariablesBaseSpec();
+  empty["dimensions"] = nlohmann::json::array();
+  EXPECT_TRUE(validate_schema(empty).ok()) << validate_schema(empty);
+
+  // Non-positive sizes are rejected by the NamedDimension ref.
+  nlohmann::json zero = HeaderVariablesBaseSpec();
+  zero["dimensions"] =
+      nlohmann::json::array({{{"name", "trace"}, {"size", 0}}});
+  EXPECT_FALSE(validate_schema(zero).ok());
+
+  // Non-integer sizes are rejected.
+  nlohmann::json fractional = HeaderVariablesBaseSpec();
+  fractional["dimensions"] =
+      nlohmann::json::array({{{"name", "trace"}, {"size", 2.5}}});
+  EXPECT_FALSE(validate_schema(fractional).ok());
+
+  // Unknown keys on a catalog entry are rejected (additionalProperties).
+  nlohmann::json extra = HeaderVariablesBaseSpec();
+  extra["dimensions"] =
+      nlohmann::json::array({{{"name", "trace"}, {"size", 8}, {"unit", "m"}}});
+  EXPECT_FALSE(validate_schema(extra).ok());
+}
+
 }  // namespace

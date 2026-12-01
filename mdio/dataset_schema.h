@@ -26,13 +26,14 @@ https://mdio-python.readthedocs.io/en/stable/data_models/version_1.html
 It should NOT be modified unless the MDIO Dataset model schema is updated.
 
 DELIBERATE C++ EXTENSION (creation-JSON header variables): the root
-"headerVariables" property and the "$defs/HeaderVariable" /
-"$defs/HeaderVariableMetadata" definitions below go beyond mdio-python
-v1.2.3's model, whose Dataset Pydantic class has no such field (its
-extra="forbid" rejects creation JSONs carrying the key). The extension
-tracks the upstream issue for Python-side acceptance; the next schema
-regeneration from Python MUST re-derive these additions, otherwise they
-are silently dropped. kSchemaVersion is not bumped (Python is still 1.2.3).
+"headerVariables" property, the root "dimensions" catalog property, and the
+"$defs/HeaderVariable" / "$defs/HeaderVariableMetadata" definitions below go
+beyond mdio-python v1.2.3's model, whose Dataset Pydantic class has no such
+fields (its extra="forbid" rejects creation JSONs carrying the keys). The
+extension tracks the upstream issue for Python-side acceptance; the next
+schema regeneration from Python MUST re-derive these additions, otherwise
+they are silently dropped. kSchemaVersion is not bumped (Python is still
+1.2.3).
 
 NOTE: The kDatasetSchema raw string literal below is wrapped in
 "clang-format off/on" guards. Running "clang-format -i" will otherwise reflow
@@ -71,6 +72,14 @@ would prematurely terminate a bare R"( )" literal. Keep the JSON delimiter.
             "$ref": "#/$defs/HeaderVariable"
          },
          "title": "HeaderVariables",
+         "type": "array"
+      },
+      "dimensions": {
+         "description": "Standalone dimension declarations needed by header variables (labels that no ordinary variable embeds in object form).",
+         "items": {
+            "$ref": "#/$defs/NamedDimension"
+         },
+         "title": "Dimensions",
          "type": "array"
       }
    },

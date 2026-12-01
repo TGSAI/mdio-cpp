@@ -97,6 +97,82 @@ inline Future<void> write_zmetadata(
 }
 
 /**
+ * @brief Writes the metadata for the dataset at an explicitly given version
+ * and store base.
+ *
+ * This is the decoupled form of write_zmetadata: neither the Zarr version
+ * nor the store location is derived from json_variables[0], so a commit
+ * whose every variable is a modified header (empty spec vector) still
+ * rewrites the root metadata. An empty spec vector is legal: only the root
+ * group metadata is persisted.
+ *
+ * @param version The Zarr version to use.
+ * @param store_base The dataset root path (local path or gs:// / s3:// URI).
+ * @param dataset_metadata The metadata for the dataset.
+ * @param json_variables The JSON variables (may be empty).
+ * @param context Optional TensorStore context for credentials/configuration.
+ * @return An `mdio::Future<void>` representing the asynchronous write.
+ */
+inline Future<void> write_zmetadata(
+    zarr::ZarrVersion version, const std::string& store_base,
+    const ::nlohmann::json& dataset_metadata,
+    const std::vector<::nlohmann::json>& json_variables,
+    tensorstore::Context context = tensorstore::Context::Default()) {
+  return zarr::WriteDatasetMetadata(version, store_base, dataset_metadata,
+                                    json_variables, context);
+}
+
+/**
+ * @brief Reconstructs the dataset root path from a variable spec's kvstore.
+ *
+ * The commit path needs the dataset root to pass to the decoupled
+ * write_zmetadata overload. A file kvstore yields the path minus its last
+ * component; a cloud kvstore yields the reconstructed gs:// / s3:// URI so
+ * ResolveKvStoreLocation can split it back into bucket + path.
+ *
+ * @param spec A variable (or commit) spec carrying a kvstore object.
+ * @param version The Zarr version, for error context only.
+ * @return The dataset root path, or InvalidArgumentError for a spec without
+ * a usable kvstore path.
+ */
+inline Result<std::string> StoreBaseFromSpec(const ::nlohmann::json& spec,
+                                             zarr::ZarrVersion version) {
+  if (!spec.contains("kvstore") || !spec["kvstore"].is_object() ||
+      !spec["kvstore"].contains("path") ||
+      !spec["kvstore"]["path"].is_string()) {
+    return absl::InvalidArgumentError(
+        "Cannot derive the dataset root: a commit spec has no string "
+        "kvstore path (version " +
+        std::string(version == zarr::ZarrVersion::kV3 ? "3" : "2") + ").");
+  }
+  const std::string driver = spec["kvstore"].contains("driver") &&
+                                     spec["kvstore"]["driver"].is_string()
+                                 ? spec["kvstore"]["driver"].get<std::string>()
+                                 : std::string("file");
+  std::string path = spec["kvstore"]["path"].get<std::string>();
+  // Strip the trailing variable name; the kvstore path of a Variable spec
+  // may carry a trailing slash that belongs to the variable itself.
+  while (!path.empty() && path.back() == '/') {
+    path.pop_back();
+  }
+  const size_t last_slash = path.find_last_of('/');
+  const std::string base = last_slash == std::string::npos
+                               ? std::string()
+                               : path.substr(0, last_slash);
+  if (driver == "gcs" || driver == "s3") {
+    if (!spec["kvstore"].contains("bucket") ||
+        !spec["kvstore"]["bucket"].is_string()) {
+      return absl::InvalidArgumentError(
+          "Cannot derive the dataset root: a cloud commit spec has no "
+          "string kvstore bucket.");
+    }
+    const std::string scheme = driver == "gcs" ? "gs://" : "s3://";
+    return scheme + spec["kvstore"]["bucket"].get<std::string>() + "/" + base;
+  }
+  return base;
+}
+
+/**
  * @brief Retrieves the .zmetadata for the dataset.
  * This is for executing a read on the dataset's consolidated metadata.
  * It will also attempt to infer the driver based on the prefix of the path.
@@ -975,6 +1051,48 @@ class Dataset {
     HeaderVariableCollection header_collection;
     std::vector<::nlohmann::json> normal_specs;
     normal_specs.reserve(json_variables.size());
+
+    // First pass: derive and validate every spec name BEFORE any store is
+    // touched. Header names must be unique among themselves, non-empty, and
+    // must not collide with an ordinary variable name; ordinary variable
+    // names must be non-empty (an empty kvstore path component would
+    // otherwise clobber the dataset root metadata).
+    {
+      std::unordered_set<std::string> header_names;
+      std::unordered_set<std::string> ordinary_names;
+      for (const auto& json : json_variables) {
+        if (!json.contains("kvstore") || !json["kvstore"].is_object() ||
+            !json["kvstore"].contains("path") ||
+            !json["kvstore"]["path"].is_string()) {
+          return absl::InvalidArgumentError(
+              "Variable spec is missing a string kvstore path.");
+        }
+        const std::string name = internal::VariableNameFromKvstorePath(
+            json["kvstore"]["path"].get<std::string>());
+        if (name.empty()) {
+          return absl::InvalidArgumentError(
+              "Variable name must be a non-empty string: a spec kvstore "
+              "path must end in the variable name.");
+        }
+        if (internal::IsHeaderOnlySpec(json)) {
+          if (!header_names.insert(name).second) {
+            return absl::InvalidArgumentError(
+                "Duplicate header variable name '" + name +
+                "': header variable specs must have unique names.");
+          }
+        } else {
+          ordinary_names.insert(name);
+        }
+      }
+      for (const auto& header_name : header_names) {
+        if (ordinary_names.count(header_name) > 0) {
+          return absl::InvalidArgumentError(
+              "Header variable '" + header_name +
+              "' collides with an existing variable name.");
+        }
+      }
+    }
+
     for (const auto& json : json_variables) {
       if (internal::IsHeaderOnlySpec(json)) {
         auto header_var = HeaderVariable<>::FromSpec(json);
@@ -1369,26 +1487,48 @@ class Dataset {
       // leaves exactly one writer per modified child (PublishMetadata, whose
       // BuildPublishAttrs output is the current truth). V2 keeps every
       // header: the consolidated .zmetadata entries must carry the current
-      // attributes, and .zmetadata/.zattrs are distinct files there.
+      // attributes, and .zattrs are distinct files there. Unmodified headers
+      // are persisted idempotently: their commit specs carry exactly the
+      // BuildPublishAttrs content PublishMetadata would write.
       if (v3_commit && modified_header_names.count(key) > 0) {
         continue;
       }
       json_vars.emplace_back(header_variables.at(key).value().ToCommitJson());
     }
-    if (json_vars.empty() && !header_keys.empty()) {
-      // Fallback for a header-only dataset whose every header is modified:
-      // an empty spec vector would no-op write_zmetadata and skip the root
-      // metadata rewrite, so restore the full vector. Both writers now
-      // persist the same data (long_name/_ARRAY_DIMENSIONS included), so the
-      // residual ordering nondeterminism is benign.
-      for (const auto& key : header_keys) {
-        json_vars.emplace_back(header_variables.at(key).value().ToCommitJson());
+
+    // The root write is decoupled from json_variables[0]: an explicit
+    // version and store base are passed so a header-only commit whose every
+    // header is modified (empty spec vector) still rewrites the root
+    // metadata. No dummy specs and no all-modified fallback.
+    zarr::ZarrVersion commit_version =
+        v3_commit ? zarr::ZarrVersion::kV3 : zarr::ZarrVersion::kV2;
+    std::string store_base;
+    if (!json_vars.empty()) {
+      auto store_base_result =
+          internal::StoreBaseFromSpec(json_vars.front(), commit_version);
+      if (!store_base_result.ok()) {
+        tensorstore::Future<void> err =
+            tensorstore::MakeResult<tensorstore::Future<void>>(
+                store_base_result.status());
+        return err;
       }
+      store_base = store_base_result.value();
+    } else if (!header_keys.empty()) {
+      auto store_base_result = internal::StoreBaseFromSpec(
+          header_variables.at(header_keys.front()).value().ToCommitJson(),
+          commit_version);
+      if (!store_base_result.ok()) {
+        tensorstore::Future<void> err =
+            tensorstore::MakeResult<tensorstore::Future<void>>(
+                store_base_result.status());
+        return err;
+      }
+      store_base = store_base_result.value();
     }
 
     // Now let's get the .zmetadata going.
-    auto zmetadata_future =
-        mdio::internal::write_zmetadata(metadata, json_vars, context_);
+    auto zmetadata_future = mdio::internal::write_zmetadata(
+        commit_version, store_base, metadata, json_vars, context_);
     // Finally we can loop through the updated Variables and update them.
 
     std::vector<tensorstore::Future<tensorstore::TimestampedStorageGeneration>>
@@ -1433,8 +1573,14 @@ class Dataset {
     auto pair = tensorstore::PromiseFuturePair<void>::Make();
     all_done_future.ExecuteWhenReady(
         [promise = std::move(pair.promise),
-         updates = std::move(variableFutures)](
+         updates = std::move(variableFutures), zmetadata = zmetadata_future](
             tensorstore::ReadyFuture<void> readyFut) {
+          // The root metadata write is part of the commit contract: a
+          // failure there must surface to the caller (no false success).
+          if (!zmetadata.result().ok()) {
+            promise.SetResult(zmetadata.result().status());
+            return;
+          }
           for (const auto& update : updates) {
             auto _update = update.result();
             if (!_update.ok()) {
@@ -1510,8 +1656,9 @@ class Dataset {
       out["variables"].push_back(entry);
     }
 
+    const auto header_keys = header_variables.get_iterable_accessor();
     out["headerVariables"] = nlohmann::json::array();
-    for (const auto& key : header_variables.get_iterable_accessor()) {
+    for (const auto& key : header_keys) {
       auto header_result = header_variables.at(key);
       if (!header_result.ok()) {
         return header_result.status();
@@ -1525,6 +1672,46 @@ class Dataset {
       // Header-free datasets keep the exact b1413b7 output shape: the
       // optional key is only present when it carries entries.
       out.erase("headerVariables");
+    } else {
+      // Emit the root "dimensions" catalog with ONLY the standalone
+      // declarations the headers need: labels that no ordinary variable
+      // embeds in object form (those sizes already flow through the
+      // variables). Sizes come from the headers' resolved domains. Omitted
+      // entirely when nothing needs declaration (never null or []).
+      std::unordered_map<std::string, tensorstore::Index> declared_by_variables;
+      for (const auto& entry : out["variables"]) {
+        if (!entry.contains("dimensions") || !entry["dimensions"].is_array()) {
+          continue;
+        }
+        for (const auto& dimension : entry["dimensions"]) {
+          if (dimension.is_object() && dimension.contains("name") &&
+              dimension["name"].is_string() && dimension.contains("size")) {
+            declared_by_variables[dimension["name"].get<std::string>()] =
+                dimension["size"].get<tensorstore::Index>();
+          }
+        }
+      }
+      nlohmann::json root_dimensions = nlohmann::json::array();
+      std::unordered_set<std::string> emitted;
+      for (const auto& key : header_keys) {
+        const auto& header = header_variables.at(key).value();
+        auto dimensions_view = header.dimensions();
+        auto label_it = dimensions_view.labels().begin();
+        auto shape_it = dimensions_view.shape().begin();
+        for (; label_it != dimensions_view.labels().end();
+             ++label_it, ++shape_it) {
+          const std::string label(*label_it);
+          if (label.empty() || declared_by_variables.count(label) > 0 ||
+              emitted.count(label) > 0) {
+            continue;
+          }
+          emitted.insert(label);
+          root_dimensions.push_back({{"name", label}, {"size", *shape_it}});
+        }
+      }
+      if (!root_dimensions.empty()) {
+        out["dimensions"] = root_dimensions;
+      }
     }
 
     // The output must be consumable by from_json(); validate a copy because

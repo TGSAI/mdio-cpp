@@ -435,6 +435,15 @@ class HeaderVariable : public VariableBase {
    *
    * V2 consolidated metadata must preserve the original string dtype .zarray
    * verbatim because GetZarray rejects those dtypes.
+   *
+   * The "attributes" member is exactly BuildPublishAttrs(): the live user
+   * attributes plus the structural keys (_ARRAY_DIMENSIONS, long_name,
+   * dimension_names) re-injected from the ORIGINAL on-disk attributes. The
+   * reduced metadata's long_name and dimension_names are deliberately NOT
+   * force-merged here: an unconditional merge would invent keys the store
+   * never carried (e.g. a created header without longName would grow a
+   * long_name on every commit), breaking idempotent persistence for
+   * unmodified headers.
    */
   nlohmann::json ToCommitJson() const {
     nlohmann::json json = getReducedMetadata();
@@ -452,11 +461,10 @@ class HeaderVariable : public VariableBase {
     }
 
     if (json.contains("long_name")) {
-      json["attributes"]["long_name"] = json["long_name"];
       json.erase("long_name");
     }
-    if (metadata.contains("dimension_names")) {
-      json["attributes"]["dimension_names"] = metadata["dimension_names"];
+    if (json.contains("dimension_names")) {
+      json.erase("dimension_names");
     }
     return json;
   }

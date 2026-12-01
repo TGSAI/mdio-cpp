@@ -363,44 +363,33 @@ inline tensorstore::Result<nlohmann::json> BuildHeaderOnlyArrayMetadata(
   return array_metadata;
 }
 
+namespace internal {
+
 /**
- * @brief Writes metadata for a Zarr V3 dataset (NO consolidated metadata).
+ * @brief Writes V3 metadata under a pre-resolved store location.
  *
- * For Zarr V3, we write individual zarr.json files for each array and the
- * group. Consolidated metadata is NOT supported for Zarr V3.
+ * Writes the root group zarr.json and, for every header-only spec, the
+ * child's zarr.json (metadata-only arrays are never opened through
+ * TensorStore, so TensorStore cannot write them). Ordinary children are
+ * written by TensorStore itself. An empty spec vector is legal here: the
+ * root group metadata is still persisted, which is what the commit path
+ * needs once it stops routing through json_variables[0].
  *
+ * @param location The resolved kvstore location of the DATASET root.
  * @param dataset_metadata The metadata for the dataset.
- * @param json_variables The JSON variables.
+ * @param json_variables The JSON variables (may be empty).
  * @param context Optional TensorStore context for credentials/configuration.
  * @return An `mdio::Future<void>` representing the asynchronous write.
  */
-inline Future<void> WriteMetadata(
-    const ::nlohmann::json& dataset_metadata,
+inline Future<void> WriteMetadataAtLocation(
+    const KvStoreLocation& location, const ::nlohmann::json& dataset_metadata,
     const std::vector<::nlohmann::json>& json_variables,
     tensorstore::Context context = tensorstore::Context::Default()) {
-  // Determine the base path and driver
-  std::string driver =
-      json_variables[0]["kvstore"]["driver"].get<std::string>();
-
-  std::vector<std::string> file_parts = absl::StrSplit(
-      json_variables[0]["kvstore"]["path"].get<std::string>(), '/');
-  size_t toRemove = file_parts.back().size();
-  std::string basePath =
-      json_variables[0]["kvstore"]["path"].get<std::string>().substr(
-          0, json_variables[0]["kvstore"]["path"].get<std::string>().size() -
-                 toRemove - 1);
-  // Ensure basePath has trailing slash for directory operations
-  if (!basePath.empty() && basePath.back() != '/') {
-    basePath.push_back('/');
-  }
-
   nlohmann::json kvstore = nlohmann::json::object();
-  kvstore["driver"] = driver;
-  kvstore["path"] = basePath;
-
-  if (driver == "gcs" || driver == "s3") {
-    kvstore["bucket"] =
-        json_variables[0]["kvstore"]["bucket"].get<std::string>();
+  kvstore["driver"] = location.driver;
+  kvstore["path"] = location.path;
+  if (location.driver == "gcs" || location.driver == "s3") {
+    kvstore["bucket"] = location.bucket;
   }
 
   auto kvs_future = tensorstore::kvstore::Open(kvstore, context);
@@ -422,7 +411,9 @@ inline Future<void> WriteMetadata(
   write_futures.push_back(root_future);
 
   // TensorStore writes numeric arrays, but metadata-only arrays are never
-  // opened through TensorStore. Persist their child zarr.json files explicitly.
+  // opened through TensorStore. Persist their child zarr.json files
+  // explicitly. Modified headers are excluded by the caller (commit path);
+  // unmodified header children are rewritten idempotently.
   for (const auto& json : json_variables) {
     const nlohmann::json& header_flag = json.contains("_mdio_header_only")
                                             ? json["_mdio_header_only"]
@@ -453,6 +444,53 @@ inline Future<void> WriteMetadata(
   }
 
   return tensorstore::WaitAllFuture(write_futures);
+}
+
+}  // namespace internal
+
+/**
+ * @brief Writes metadata for a Zarr V3 dataset (NO consolidated metadata).
+ *
+ * For Zarr V3, we write individual zarr.json files for each array and the
+ * group. Consolidated metadata is NOT supported for Zarr V3.
+ *
+ * The version and base store are derived from json_variables[0]; the
+ * explicit-location overload (WriteMetadataAtLocation) is the decoupled
+ * form used when no leading variable spec exists.
+ *
+ * @param dataset_metadata The metadata for the dataset.
+ * @param json_variables The JSON variables.
+ * @param context Optional TensorStore context for credentials/configuration.
+ * @return An `mdio::Future<void>` representing the asynchronous write.
+ */
+inline Future<void> WriteMetadata(
+    const ::nlohmann::json& dataset_metadata,
+    const std::vector<::nlohmann::json>& json_variables,
+    tensorstore::Context context = tensorstore::Context::Default()) {
+  // Determine the base path and driver
+  std::string driver =
+      json_variables[0]["kvstore"]["driver"].get<std::string>();
+
+  std::vector<std::string> file_parts = absl::StrSplit(
+      json_variables[0]["kvstore"]["path"].get<std::string>(), '/');
+  size_t toRemove = file_parts.back().size();
+  std::string basePath =
+      json_variables[0]["kvstore"]["path"].get<std::string>().substr(
+          0, json_variables[0]["kvstore"]["path"].get<std::string>().size() -
+                 toRemove - 1);
+  // Ensure basePath has trailing slash for directory operations
+  if (!basePath.empty() && basePath.back() != '/') {
+    basePath.push_back('/');
+  }
+
+  std::string bucket;
+  if (driver == "gcs" || driver == "s3") {
+    bucket = json_variables[0]["kvstore"]["bucket"].get<std::string>();
+  }
+
+  return internal::WriteMetadataAtLocation(
+      KvStoreLocation{driver, bucket, basePath}, dataset_metadata,
+      json_variables, context);
 }
 
 // ============================================================================
