@@ -314,6 +314,7 @@ mdio_cc_test(
     absl::log_initialize
     absl::log_sink
     absl::log_internal_log_sink_set
+    absl::scoped_mock_log
 )
 
 mdio_cc_test(
