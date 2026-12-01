@@ -781,6 +781,136 @@ TEST(HeaderVariableCreationJsonTest, UnrepresentableDtypeFailsLoudly) {
               ::testing::HasSubstr("fixed_length_ascii"));
 }
 
+namespace {
+
+/**
+ * @brief A V3 scalar header spec whose fixed_length_utf32 data type carries
+ * the given JSON value as "length_bytes" (the on-disk configuration the
+ * serializer must treat as external input).
+ */
+nlohmann::json V3HeaderSpecWithLengthBytes(const nlohmann::json& length_bytes) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "/tmp/dataset/segy_file_header"},
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {
+        "name": "fixed_length_utf32",
+        "configuration": {"length_bytes": 4}
+      },
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  spec["_mdio_array_metadata"]["data_type"]["configuration"]["length_bytes"] =
+      length_bytes;
+  return spec;
+}
+
+}  // namespace
+
+TEST(HeaderVariableCreationJsonTest, StringLengthBytesFailsAsResult) {
+  // Store metadata is external input: a string length_bytes must surface as
+  // a Result error, never an uncaught nlohmann get<uint64_t> throw (spec
+  // edge 5: no JSON get<> throw out of a Result API).
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json("16")));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+  EXPECT_THAT(entry.status().message(), ::testing::HasSubstr("length_bytes"));
+}
+
+TEST(HeaderVariableCreationJsonTest, BooleanLengthBytesFailsAsResult) {
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(true)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+}
+
+TEST(HeaderVariableCreationJsonTest, NullLengthBytesFailsAsResult) {
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(nullptr)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+}
+
+TEST(HeaderVariableCreationJsonTest, FractionalLengthBytesIsNotTruncated) {
+  // 8.5 silently truncating to 8 would serialize "U2" and re-create a
+  // different dtype width (spec edge 5: no truncation). The strict-integer
+  // rule matches the root-catalog reader (8.0 is a float, not an integer).
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(8.5)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+
+  auto float_header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(8.0)));
+  ASSERT_TRUE(float_header.ok()) << float_header.status();
+  auto float_entry =
+      mdio::internal::HeaderVariableToCreationJson(float_header.value());
+  ASSERT_FALSE(float_entry.ok());
+  EXPECT_EQ(float_entry.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST(HeaderVariableCreationJsonTest, NegativeLengthBytesDoesNotWrapUnsigned) {
+  // -8 must not reinterpret as a huge unsigned count (2^64-8).
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(-8)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+}
+
+TEST(HeaderVariableCreationJsonTest, ZeroLengthBytesFailsAsResult) {
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(0)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_FALSE(entry.ok());
+  EXPECT_EQ(entry.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(entry.status().message(),
+              ::testing::HasSubstr("segy_file_header"));
+}
+
+TEST(HeaderVariableCreationJsonTest, PositiveIntegerLengthBytesStillMaps) {
+  // The guard must not over-reject: valid integer counts keep their
+  // mapping (8 -> "U2", and the raw-bytes partner 240 -> "U60" through the
+  // same fixed_length_utf32 rule set).
+  auto header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(8)));
+  ASSERT_TRUE(header.ok()) << header.status();
+  auto entry = mdio::internal::HeaderVariableToCreationJson(header.value());
+  ASSERT_TRUE(entry.ok()) << entry.status();
+  EXPECT_EQ(entry->at("dataType"), "U2");
+
+  auto wide_header = mdio::HeaderVariable<>::FromSpec(
+      V3HeaderSpecWithLengthBytes(nlohmann::json(240)));
+  ASSERT_TRUE(wide_header.ok()) << wide_header.status();
+  auto wide_entry =
+      mdio::internal::HeaderVariableToCreationJson(wide_header.value());
+  ASSERT_TRUE(wide_entry.ok()) << wide_entry.status();
+  EXPECT_EQ(wide_entry->at("dataType"), "U60");
+}
+
 // ==========================================================================
 // Creation-JSON malformed input (Construct-level)
 // ==========================================================================

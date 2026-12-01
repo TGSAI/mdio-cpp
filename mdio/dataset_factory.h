@@ -1728,9 +1728,20 @@ inline Result<nlohmann::json> HeaderVariableToCreationJson(
         array_metadata["data_type"].contains("configuration") &&
         array_metadata["data_type"]["configuration"].is_object() &&
         array_metadata["data_type"]["configuration"].contains("length_bytes")) {
-      length_bytes =
-          array_metadata["data_type"]["configuration"]["length_bytes"]
-              .get<uint64_t>();
+      const nlohmann::json& length_bytes_value =
+          array_metadata["data_type"]["configuration"]["length_bytes"];
+      // Store metadata is external input: a non-integer length_bytes must
+      // surface as a Result error -- never an uncaught nlohmann get<>()
+      // throw (string/bool/null), never a silent float truncation
+      // (8.5 -> "U2") and never a negative reinterpretation as a huge
+      // unsigned count. Strict-integer matches the root-catalog reader.
+      if (!length_bytes_value.is_number_integer() || length_bytes_value <= 0) {
+        return absl::InvalidArgumentError(
+            "Header variable '" + name +
+            "': \"length_bytes\" must be a positive integer, got " +
+            length_bytes_value.dump() + ".");
+      }
+      length_bytes = length_bytes_value.get<uint64_t>();
     }
   }
   auto data_type =
