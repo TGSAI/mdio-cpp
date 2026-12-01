@@ -147,10 +147,11 @@ assumed:
   `set_fill_value` rule-set outcome for unmapped families).
 
 Advertised reader matrix (zarr 3.1.3 / xarray 2025.10.1 / numpy 2.3.3, the
-project venv): V3 U1/U16/U40/U80 scalar+shaped and V240 scalar open with the
-correct dtype/fill/dims; V2 U16/U40 scalar+shaped open through both the
-physical (`.zarray`/`.zattrs`) and consolidated (`.zmetadata`) routes. This is
-exactly what ran — no S-family created store is claimed against real readers.
+project venv): V3 opens with the correct dtype/fill/dims — U1 scalar, U16 and
+U80 shaped, U40 scalar+shaped, and V240 scalar; V2 U16/U40 scalar+shaped open
+through both the physical (`.zarray`/`.zattrs`) and consolidated
+(`.zmetadata`) routes. This is exactly what ran — no S-family created store
+is claimed against real readers.
 
 ## Open / Create behavior
 
@@ -159,8 +160,10 @@ exactly what ran — no S-family created store is claimed against real readers.
   dimensions, translates the standard variables, then translates each header
   entry and **appends** the header specs after the standard specs.
   `json_variables[0]` stays the first standard variable whenever one exists.
-  Header entry names must not collide with variable names or with each other
-  (`InvalidArgumentError` from `Construct`); header `dimensions` must
+  Header entry names must be non-empty and must not collide with variable
+  names or with each other (`InvalidArgumentError`; `Construct` rejects
+  these on the create path, and the shared `Dataset::Open` first pass
+  re-checks the same rules before any IO); header `dimensions` must
   reference labels registered by the variables or the root `dimensions`
   catalog (`InvalidArgumentError` naming the label — never a synthesized
   zero shape). Root catalog entries must carry a positive integer size;
@@ -170,7 +173,11 @@ exactly what ran — no S-family created store is claimed against real readers.
   `InvalidArgumentError` **before any IO** — no store directory is created.
 - `Dataset::Open`: header specs go through `HeaderVariable::FromSpec` into
   `header_collection` (disjoint from `variables`); standard specs go through
-  `Variable<>::Open`. On create, the create pipeline owns the initial
+  `Variable<>::Open`. A first-pass validation runs before any IO — on the
+  create path and when opening an existing store alike: spec names must be
+  non-empty, header names unique among themselves, and header names must not
+  collide with ordinary variable names (`InvalidArgumentError`). On create,
+  the create pipeline owns the initial
   metadata writes: `write_zmetadata` receives the full spec vector and the
   V2/V3 writers persist header specs — V2 gets PHYSICAL per-child
   `.zarray`/`.zattrs` files (not only consolidated `.zmetadata` entries) plus
@@ -265,10 +272,14 @@ them silent on either side:
   sides (C++ `InvalidArgumentError` from `Construct`/`Open`; Python
   `ValueError` at builder/conversion time) — the JSON schemas alone cannot
   express label uniqueness or size agreement.
-- pydantic's lax input coercions (e.g. `"4"` or `true` as a size,
+- pydantic's lax input coercions (e.g. `"4"` or `8.0` as a size,
   snake_case keys) are Python-input-tolerance only; C++ validates strictly
-  (`is_number_integer`, exact keys). Neither serializer ever emits such
-  forms, so exchanged documents conform to both schemas.
+  (`is_number_integer`, exact keys). Booleans are the sharp edge across
+  layers: the Python builder rejects them outright (`ValueError`), the raw
+  pydantic model lax-coerces `true` to the integer `1` (and `false` fails
+  the positive-size bound), and C++ rejects `true` outright. No layer ever
+  emits a boolean/string/fractional size, so exchanged documents conform to
+  both schemas.
 - The creation form carries no codec/chunk-grid/storage-layout vocabulary:
   re-creating preserves name, dtype, shape and attributes but not the
   physical layout (below). Storage unit types and normalizers are not part
