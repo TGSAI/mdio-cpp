@@ -700,6 +700,50 @@ TEST(ZarrV2, PrepareVariableAttributes_EmptyLongName) {
   EXPECT_FALSE(attrs.contains("long_name"));
 }
 
+TEST(ZarrV2, WriteConsolidatedMetadata_RejectsHeaderSpecMissingZarray) {
+  // Regression: a header-only spec without "_mdio_zarray" (e.g. a V3-shaped
+  // spec reaching the V2 writer) used to hit nlohmann's const operator[] on
+  // the missing key, which aborts in builds with assertions enabled. The
+  // writer must fail loudly instead. The guard fires before any kvstore I/O,
+  // so no filesystem interaction happens here.
+  nlohmann::json header_spec = {
+      {"_mdio_header_only", true},
+      {"driver", "zarr"},
+      {"kvstore",
+       {{"driver", "file"}, {"path", "zarrs/guard/segy_file_header"}}},
+      {"_mdio_zattrs", {{"textHeader", "C01 EXAMPLE"}}}};
+  nlohmann::json dataset_metadata = {{"name", "guard"}};
+
+  auto write_future = mdio::zarr::v2::WriteConsolidatedMetadata(
+      dataset_metadata, {header_spec});
+  auto status = write_future.status();
+  ASSERT_FALSE(status.ok()) << status;
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), testing::HasSubstr("segy_file_header"));
+  EXPECT_THAT(status.message(), testing::HasSubstr("_mdio_zarray"));
+}
+
+TEST(ZarrV2, WriteConsolidatedMetadata_RejectsHeaderSpecNonObjectZarray) {
+  // A mistyped "_mdio_zarray" (not a JSON object) must also fail loudly
+  // instead of being copied verbatim into the consolidated metadata.
+  nlohmann::json header_spec = {
+      {"_mdio_header_only", true},
+      {"driver", "zarr"},
+      {"kvstore",
+       {{"driver", "file"}, {"path", "zarrs/guard/segy_trace_header"}}},
+      {"_mdio_zarray", "<U40"},
+      {"_mdio_zattrs", {{"traceHeader", "C02 EXAMPLE"}}}};
+  nlohmann::json dataset_metadata = {{"name", "guard"}};
+
+  auto write_future = mdio::zarr::v2::WriteConsolidatedMetadata(
+      dataset_metadata, {header_spec});
+  auto status = write_future.status();
+  ASSERT_FALSE(status.ok()) << status;
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), testing::HasSubstr("segy_trace_header"));
+  EXPECT_THAT(status.message(), testing::HasSubstr("_mdio_zarray"));
+}
+
 }  // namespace ZarrV2Tests
 
 // =============================================================================

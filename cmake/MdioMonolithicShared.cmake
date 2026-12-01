@@ -39,6 +39,8 @@ set(mdio_MONOLITH_DEPS
   tensorstore::index_space_index_transform
   tensorstore::util_status_testutil
   nlohmann_json_schema_validator::nlohmann_json_schema_validator
+  # mdio.h pulls dataset.h, whose to_json() emits ABSL_LOG(WARNING).
+  absl::log
 )
 
 # Route the .so link through MdioWholeArchiveLink.cmake so the entire static

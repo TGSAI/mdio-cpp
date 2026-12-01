@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "mdio/impl.h"
 #include "mdio/zarr/zarr_driver.h"
@@ -211,6 +212,35 @@ inline nlohmann::json PrepareVariableAttributes(const nlohmann::json& json) {
 }
 
 /**
+ * @brief Extracts the consolidated .zarray metadata from a header-only spec.
+ *
+ * V2 consolidated metadata must preserve the original string-dtype .zarray
+ * verbatim (GetZarray rejects those dtypes), so a header-only variable spec
+ * has to carry it under "_mdio_zarray". Reading that key with the const
+ * operator[] on a spec shaped for another version (e.g. a V3 spec carrying
+ * "_mdio_array_metadata") would be undefined behavior on the missing key and
+ * aborts in builds with assertions enabled. Mirrors the V3 error-status
+ * pattern (zarr_v3.h BuildHeaderOnlyArrayMetadata).
+ *
+ * @param json The header-only variable spec.
+ * @param var_name The variable name, used for error context.
+ * @return The "_mdio_zarray" JSON object on success, or an error naming the
+ * offending variable and spec problem.
+ */
+inline Result<nlohmann::json> BuildHeaderOnlyZarray(
+    const nlohmann::json& json, const std::string& var_name) {
+  auto zarray = json.find("_mdio_zarray");
+  if (zarray == json.end() || !zarray->is_object()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "V2 header-only variable \"", var_name,
+        "\" has no valid \"_mdio_zarray\" object: header-only specs must "
+        "carry the consolidated .zarray metadata (V3-shaped specs with "
+        "\"_mdio_array_metadata\" are rejected here)."));
+  }
+  return *zarray;
+}
+
+/**
  * @brief Writes the consolidated metadata (.zmetadata) for a dataset.
  *
  * @param dataset_metadata The metadata for the dataset.
@@ -245,7 +275,8 @@ inline Future<void> WriteConsolidatedMetadata(
 
     if (json.contains("_mdio_header_only") &&
         json["_mdio_header_only"].get<bool>()) {
-      zmetadata["metadata"][zarray_key] = json["_mdio_zarray"];
+      MDIO_ASSIGN_OR_RETURN(zmetadata["metadata"][zarray_key],
+                            BuildHeaderOnlyZarray(json, var_name));
       if (json.contains("attributes")) {
         zmetadata["metadata"][zattrs_key] = json["attributes"];
       } else if (json.contains("_mdio_zattrs")) {
