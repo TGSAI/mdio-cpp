@@ -25,6 +25,16 @@ https://mdio-python.readthedocs.io/en/stable/data_models/version_1.html
 
 It should NOT be modified unless the MDIO Dataset model schema is updated.
 
+DELIBERATE C++ EXTENSION (creation-JSON header variables): the root
+"headerVariables" property, the root "dimensions" catalog property, and the
+"$defs/HeaderVariable" / "$defs/HeaderVariableMetadata" definitions below go
+beyond mdio-python v1.2.3's model, whose Dataset Pydantic class has no such
+fields (its extra="forbid" rejects creation JSONs carrying the keys). The
+extension tracks the upstream issue for Python-side acceptance; the next
+schema regeneration from Python MUST re-derive these additions, otherwise
+they are silently dropped. kSchemaVersion is not bumped (Python is still
+1.2.3).
+
 NOTE: The kDatasetSchema raw string literal below is wrapped in
 "clang-format off/on" guards. Running "clang-format -i" will otherwise reflow
 the JSON inside the raw string literal and corrupt it. Do not remove the guards.
@@ -55,6 +65,22 @@ would prematurely terminate a bare R"( )" literal. Keep the JSON delimiter.
       "metadata": {
          "$ref": "#/$defs/DatasetMetadata",
          "description": "Dataset metadata."
+      },
+      "headerVariables": {
+         "description": "Metadata-only header variables of the MDIO dataset.",
+         "items": {
+            "$ref": "#/$defs/HeaderVariable"
+         },
+         "title": "HeaderVariables",
+         "type": "array"
+      },
+      "dimensions": {
+         "description": "Standalone dimension declarations needed by header variables (labels that no ordinary variable embeds in object form).",
+         "items": {
+            "$ref": "#/$defs/NamedDimension"
+         },
+         "title": "Dimensions",
+         "type": "array"
       }
    },
    "$defs": {
@@ -483,6 +509,81 @@ would prematurely terminate a bare R"( )" literal. Keep the JSON delimiter.
             "frequency"
          ],
          "title": "FrequencyUnitModel",
+         "type": "object"
+      },
+      "HeaderVariable": {
+         "additionalProperties": false,
+         "description": "A metadata-only variable whose content lives in attributes.",
+         "properties": {
+            "dataType": {
+               "anyOf": [
+                  {
+                     "enum": [
+                        "V240"
+                     ],
+                     "title": "V240",
+                     "type": "string"
+                  },
+                  {
+                     "pattern": "^[SU][1-9][0-9]*$",
+                     "type": "string"
+                  }
+               ],
+               "description": "Type of the header (string/bytes families).",
+               "title": "Datatype"
+            },
+            "dimensions": {
+               "description": "Dimension labels; empty for a scalar header.",
+               "items": {
+                  "type": "string"
+               },
+               "title": "Dimensions",
+               "type": "array"
+            },
+            "longName": {
+               "anyOf": [
+                  {
+                     "type": "string"
+                  },
+                  {
+                     "type": "null"
+                  }
+               ],
+               "default": null,
+               "description": "Fully descriptive name.",
+               "title": "Longname"
+            },
+            "metadata": {
+               "$ref": "#/$defs/HeaderVariableMetadata",
+               "description": "Header variable metadata.",
+               "default": null
+            },
+            "name": {
+               "description": "Name of the header variable.",
+               "title": "Name",
+               "type": "string"
+            }
+         },
+         "required": [
+            "dataType",
+            "dimensions",
+            "name"
+         ],
+         "title": "HeaderVariable",
+         "type": "object"
+      },
+      "HeaderVariableMetadata": {
+         "additionalProperties": false,
+         "description": "Metadata for header variables.",
+         "properties": {
+            "attributes": {
+               "additionalProperties": true,
+               "description": "User attributes.",
+               "title": "Attributes",
+               "type": "object"
+            }
+         },
+         "title": "HeaderVariableMetadata",
          "type": "object"
       },
       "Histogram": {

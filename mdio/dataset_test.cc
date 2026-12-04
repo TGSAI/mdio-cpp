@@ -1845,6 +1845,20 @@ nlohmann::json FindVariableEntry(const nlohmann::json& creation_json,
   return nlohmann::json();
 }
 
+/**
+ * @brief Returns the headerVariables entry with the given name from a
+ * creation JSON, or a null JSON when absent.
+ */
+nlohmann::json FindHeaderEntry(const nlohmann::json& creation_json,
+                               const std::string& name) {
+  for (const auto& entry : creation_json.at("headerVariables")) {
+    if (entry.at("name") == name) {
+      return entry;
+    }
+  }
+  return nlohmann::json();
+}
+
 TEST_P(DatasetVersionTest, toJsonRoundTrip) {
   auto json_vars = GetToyExample();
   auto datasetRes = mdio::Dataset::from_json(json_vars, base_path_, version_,
@@ -1962,9 +1976,10 @@ TEST_P(DatasetVersionTest, toJsonOutputPassesSchemaValidation) {
 // spec. The remaining struct limitation is cross-tool (zarr-python write
 // dialect, Issue 01) — not mdio-cpp round-trip.
 
-TEST(Dataset, toJsonRejectsHeaderOnlyDatasetLoudly) {
+TEST(Dataset, toJsonHeaderOnlyDatasetRoundTrips) {
   // Header variables can only be built through Dataset::Open with a
-  // header-only spec; from_json() has no creation representation for them.
+  // header-only spec; this fixture is the V3 scalar form (length_bytes 4,
+  // i.e. the on-disk "<U1" equivalent).
   const nlohmann::json metadata = {
       {"name", "header_only"},
       {"apiVersion", "1.0.0"},
@@ -1988,32 +2003,153 @@ TEST(Dataset, toJsonRejectsHeaderOnlyDatasetLoudly) {
     }
   })");
 
-  auto dsRes =
-      mdio::Dataset::Open(metadata, {header_spec}, mdio::constants::kOpen);
+  std::filesystem::remove_all("zarrs/to_json_header_only");
+  auto dsRes = mdio::Dataset::Open(metadata, {header_spec},
+                                   mdio::constants::kCreateClean);
   ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
   auto ds = dsRes.value();
   ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
   ASSERT_TRUE(ds.variables.get_iterable_accessor().empty());
 
   auto jsonRes = ds.to_json();
-  ASSERT_FALSE(jsonRes.status().ok());
-  EXPECT_EQ(jsonRes.status().code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(jsonRes.status().message(),
-              testing::HasSubstr("no standard variables"));
-  EXPECT_THAT(jsonRes.status().message(),
-              testing::HasSubstr("header variables"));
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  // Header-only datasets keep "variables" present and empty, with the
+  // header carried in the optional "headerVariables" array.
+  EXPECT_EQ(creation_json.at("variables"), nlohmann::json::array());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 1);
+  const nlohmann::json& entry = creation_json.at("headerVariables").at(0);
+  EXPECT_EQ(entry.at("name"), "segy_file_header");
+  // length_bytes 4 -> the "U1" creation form.
+  EXPECT_EQ(entry.at("dataType"), "U1");
+  EXPECT_EQ(entry.at("dimensions"), nlohmann::json::array());
+  EXPECT_FALSE(entry.contains("longName"));
+  EXPECT_EQ(entry.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+
+  const std::string copy_path = "zarrs/to_json_header_only_roundtrip";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV3,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+    EXPECT_TRUE(copy.variables.get_iterable_accessor().empty());
+    ASSERT_EQ(copy.header_variables.get_iterable_accessor().size(), 1);
+    auto copied_header = copy.header_variables.at("segy_file_header");
+    ASSERT_TRUE(copied_header.status().ok()) << copied_header.status();
+
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  // The copy is destroyed here so the kvstore releases its files before the
+  // directory cleanup (NFS silly-rename otherwise keeps them busy).
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all("zarrs/to_json_header_only");
 }
 
-TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
+TEST(Dataset, toJsonHeaderOnlyDatasetRoundTripsV2) {
+  // V2 counterpart of toJsonHeaderOnlyDatasetRoundTrips: a header-only
+  // dataset created from the V2 spec form must round-trip through the
+  // creation JSON with the consolidated .zmetadata path.
+  const nlohmann::json metadata = {
+      {"name", "header_only_v2"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json header_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/to_json_header_only_v2/segy_file_header"
+    },
+    "_mdio_zarray": {
+      "zarr_format": 2,
+      "shape": [],
+      "chunks": [],
+      "dtype": "<U40",
+      "compressor": null,
+      "fill_value": null,
+      "order": "C",
+      "filters": null,
+      "dimension_separator": "/"
+    },
+    "_mdio_zattrs": {
+      "textHeader": "C01 EXAMPLE"
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/to_json_header_only_v2");
+  auto dsRes = mdio::Dataset::Open(metadata, {header_spec},
+                                   mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
+  ASSERT_TRUE(ds.variables.get_iterable_accessor().empty());
+
+  auto jsonRes = ds.to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  EXPECT_EQ(creation_json.at("variables"), nlohmann::json::array());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 1);
+  const nlohmann::json& entry = creation_json.at("headerVariables").at(0);
+  EXPECT_EQ(entry.at("name"), "segy_file_header");
+  // "<U40" serializes to the "U40" creation form.
+  EXPECT_EQ(entry.at("dataType"), "U40");
+  EXPECT_EQ(entry.at("dimensions"), nlohmann::json::array());
+  EXPECT_FALSE(entry.contains("longName"));
+  EXPECT_EQ(entry.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+
+  const std::string copy_path = "zarrs/to_json_header_only_v2_roundtrip";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV2,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+    EXPECT_TRUE(copy.variables.get_iterable_accessor().empty());
+    ASSERT_EQ(copy.header_variables.get_iterable_accessor().size(), 1);
+    auto copied_header = copy.header_variables.at("segy_file_header");
+    ASSERT_TRUE(copied_header.status().ok()) << copied_header.status();
+    EXPECT_EQ(copied_header.value().get_dtype_name(), "<U40");
+
+    // The re-created store carries the verbatim V2 .zarray and the attrs.
+    std::ifstream in(copy_path + "/.zmetadata");
+    ASSERT_TRUE(in.good());
+    nlohmann::json zmetadata;
+    in >> zmetadata;
+    EXPECT_EQ(
+        zmetadata.at("metadata").at("segy_file_header/.zarray").at("dtype"),
+        "<U40");
+    EXPECT_EQ(zmetadata.at("metadata").at("segy_file_header/.zattrs"),
+              nlohmann::json({{"textHeader", "C01 EXAMPLE"}}));
+
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  // The copy is destroyed here so the kvstore releases its files before the
+  // directory cleanup (NFS silly-rename otherwise keeps them busy).
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all("zarrs/to_json_header_only_v2");
+}
+
+TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsHeaderVariables) {
   auto json_vars = GetToyExample();
   auto validated = Construct(json_vars, base_path_, version_);
   ASSERT_TRUE(validated.status().ok()) << validated.status();
   auto [metadata, normal_specs] = validated.value();
 
-  // Two header variables prove the warning is a single aggregate, not one
-  // per header variable. The specs must be shaped for the parametrized zarr
-  // version: V2 consolidated metadata writes "_mdio_zarray" verbatim, while
-  // V3 persists the child zarr.json from "_mdio_array_metadata".
+  // Two header variables prove full preservation is not limited to one. The
+  // specs must be shaped for the parametrized zarr version: V2 consolidated
+  // metadata writes "_mdio_zarray" verbatim, while V3 persists the child
+  // zarr.json from "_mdio_array_metadata".
   std::vector<nlohmann::json> specs = normal_specs;
   if (version_ == mdio::zarr::ZarrVersion::kV2) {
     specs.push_back(nlohmann::json::parse(R"({
@@ -2089,11 +2225,10 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
   ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 2);
   ASSERT_EQ(ds.variables.get_iterable_accessor().size(), 9);
 
+  // Full preservation emits no warning.
   absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_,
-                       testing::AllOf(testing::HasSubstr("2 header variable"),
-                                      testing::HasSubstr("partial"))))
-      .Times(1);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, testing::_, testing::_))
+      .Times(0);
   log.StartCapturingLogs();
 
   auto jsonRes = ds.to_json();
@@ -2101,14 +2236,26 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
   ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
   nlohmann::json creation_json = jsonRes.value();
 
-  // Only the standard variables are serialized.
+  // Both collections are serialized.
   ASSERT_EQ(creation_json.at("variables").size(), 9);
-  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_file_header").is_null());
-  EXPECT_TRUE(FindVariableEntry(creation_json, "segy_trace_header").is_null());
+  ASSERT_EQ(creation_json.at("headerVariables").size(), 2);
+  const std::string expected_dtype =
+      version_ == mdio::zarr::ZarrVersion::kV2 ? "U40" : "U1";
+  const nlohmann::json file_header =
+      FindHeaderEntry(creation_json, "segy_file_header");
+  ASSERT_FALSE(file_header.is_null());
+  EXPECT_EQ(file_header.at("dataType"), expected_dtype);
+  EXPECT_EQ(file_header.at("dimensions"), nlohmann::json::array());
+  EXPECT_EQ(file_header.at("metadata").at("attributes").at("textHeader"),
+            "C01 EXAMPLE");
+  const nlohmann::json trace_header =
+      FindHeaderEntry(creation_json, "segy_trace_header");
+  ASSERT_FALSE(trace_header.is_null());
+  EXPECT_EQ(trace_header.at("dataType"), expected_dtype);
+  EXPECT_EQ(trace_header.at("metadata").at("attributes").at("traceHeader"),
+            "C02 EXAMPLE");
 
-  // Partial round-trip: the standard variables are preserved; the header
-  // variables are intentionally absent from the re-created dataset (the
-  // creation schema cannot represent them yet).
+  // Full round-trip: both collections survive the re-create.
   const std::string copy_path = base_path_ + "_to_json_mixed_roundtrip";
   std::filesystem::remove_all(copy_path);
   {
@@ -2119,10 +2266,11 @@ TEST_P(DatasetVersionTest, toJsonMixedDatasetRoundTripsStandardVariablesOnly) {
 
     EXPECT_EQ(ds.variables.get_iterable_accessor(),
               copy.variables.get_iterable_accessor());
-    EXPECT_TRUE(copy.header_variables.get_iterable_accessor().empty());
+    EXPECT_EQ(ds.header_variables.get_iterable_accessor(),
+              copy.header_variables.get_iterable_accessor());
 
-    // The copy has no header variables, so its serialization reproduces the
-    // partial output of the original exactly.
+    // The copy serializes to the same creation JSON: the logical schema,
+    // headers included, survives the round-trip unchanged.
     auto copyJsonRes = copy.to_json();
     ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
     EXPECT_EQ(copyJsonRes.value(), creation_json);
@@ -2147,6 +2295,1147 @@ TEST_P(DatasetVersionTest, toJsonWithoutHeaderVariablesEmitsNoWarning) {
 
   auto jsonRes = ds.to_json();
   ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+
+  // Header-free output has no "headerVariables" key at all.
+  EXPECT_FALSE(jsonRes.value().contains("headerVariables"));
+}
+
+TEST(Dataset, fromJsonCreatesEmptyDatasetWithoutVariablesOrHeaders) {
+  // C7 (spec A4): a truly empty dataset (no variables, no headerVariables)
+  // fails at Construct BEFORE any IO — no store directory is created.
+  const std::string base_path = "zarrs/to_json_empty_dataset";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "empty_dataset",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": []
+  })");
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Empty dataset creation must fail before any IO.";
+  EXPECT_FALSE(std::filesystem::exists(base_path))
+      << "Empty dataset creation must not create a store.";
+}
+
+TEST(Dataset, fromJsonTreatsEmptyHeaderVariablesArrayAsAbsent) {
+  // C7 (spec A4): "headerVariables": [] behaves like an absent key, so a
+  // spec with neither variables nor headers is a truly empty dataset and
+  // fails before any IO.
+  const std::string base_path = "zarrs/to_json_empty_header_variables";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "empty_header_variables",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": []
+  })");
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Empty dataset creation must fail before any IO.";
+  EXPECT_FALSE(std::filesystem::exists(base_path))
+      << "Empty dataset creation must not create a store.";
+}
+
+// ============================================================================
+// C7 — empty dataset boundary and scalar/shaped header-only creation
+// ============================================================================
+
+TEST(EmptyDatasetAndHeaderOnly, ShapedHeaderOnlyWithoutCatalogFailsLoudly) {
+  // Regression coverage: a shaped header whose label nothing registers is
+  // rejected with an actionable error (never a zero shape).
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_no_catalog",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U40",
+       "dimensions": ["trace"]}
+    ]
+  })");
+  const std::string base_path = "zarrs/hvab_no_catalog";
+  std::filesystem::remove_all(base_path);
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok());
+  EXPECT_THAT(dsRes.status().message(), testing::HasSubstr("trace"));
+  EXPECT_FALSE(std::filesystem::exists(base_path));
+
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(EmptyDatasetAndHeaderOnly, ShapedHeaderOnlyWithCatalogCreates) {
+  // The root catalog makes the shaped header-only dataset representable.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_shaped_catalog",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U40",
+       "dimensions": ["trace"],
+       "metadata": {"attributes": {"jobId": 7}}}
+    ],
+    "dimensions": [{"name": "trace", "size": 8}]
+  })");
+  const std::string base_path = "zarrs/hvab_shaped_catalog";
+  std::filesystem::remove_all(base_path);
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), 1);
+  auto header = ds.header_variables.at("segy_trace_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  EXPECT_EQ(header.value().rank(), 1);
+
+  std::filesystem::remove_all(base_path);
+}
+
+// ============================================================================
+// C4 — Dataset::Open name validation
+// ============================================================================
+
+TEST(OpenNameValidation, CrossKindCollisionFails) {
+  // A header spec whose name equals an ordinary variable's name must fail
+  // at Open (the collection add would otherwise silently coexist).
+  const nlohmann::json metadata = {
+      {"name", "hvab_open_crosskind"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json ordinary_spec = nlohmann::json::parse(R"({
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/hvab_open_crosskind/image"
+    },
+    "metadata": {
+      "data_type": "float32",
+      "shape": [4],
+      "chunk_grid": {"name": "regular",
+                     "configuration": {"chunk_shape": [4]}},
+      "chunk_key_encoding": {"name": "default",
+                             "configuration": {"separator": "/"}},
+      "fill_value": 0.0,
+      "codecs": [{"name": "bytes"}]
+    },
+    "attributes": {"long_name": "", "dimension_names": ["x"]}
+  })");
+  const nlohmann::json header_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/hvab_open_crosskind/image"
+    },
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_open_crosskind");
+  auto dsRes = mdio::Dataset::Open(metadata, {ordinary_spec, header_spec},
+                                   mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Open must reject a header/variable name collision.";
+  std::filesystem::remove_all("zarrs/hvab_open_crosskind");
+}
+
+TEST(OpenNameValidation, EmptyHeaderNameFails) {
+  const nlohmann::json metadata = {
+      {"name", "hvab_open_empty_header"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json header_spec = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/hvab_open_empty_header/"
+    },
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_open_empty_header");
+  auto dsRes = mdio::Dataset::Open(metadata, {header_spec},
+                                   mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Open must reject an empty header variable name.";
+  std::filesystem::remove_all("zarrs/hvab_open_empty_header");
+}
+
+TEST(OpenNameValidation, EmptyOrdinaryVariableNameFails) {
+  const nlohmann::json metadata = {
+      {"name", "hvab_open_empty_var"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json ordinary_spec = nlohmann::json::parse(R"({
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/hvab_open_empty_var/"
+    },
+    "metadata": {
+      "data_type": "float32",
+      "shape": [4],
+      "chunk_grid": {"name": "regular",
+                     "configuration": {"chunk_shape": [4]}},
+      "chunk_key_encoding": {"name": "default",
+                             "configuration": {"separator": "/"}},
+      "fill_value": 0.0,
+      "codecs": [{"name": "bytes"}]
+    },
+    "attributes": {"long_name": "", "dimension_names": ["x"]}
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_open_empty_var");
+  auto dsRes = mdio::Dataset::Open(metadata, {ordinary_spec},
+                                   mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Open must reject an empty variable name.";
+  std::filesystem::remove_all("zarrs/hvab_open_empty_var");
+}
+
+TEST(OpenNameValidation, DuplicateHeaderNamesFail) {
+  // Regression coverage of the existing duplicate-header guard.
+  const nlohmann::json metadata = {
+      {"name", "hvab_open_dup_headers"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json first = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {
+      "driver": "file",
+      "path": "zarrs/hvab_open_dup_headers/segy_file_header"
+    },
+    "_mdio_array_metadata": {
+      "shape": [],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  nlohmann::json second = first;
+  second["_mdio_array_metadata"]["attributes"] = {{"textHeader", "C02"}};
+
+  std::filesystem::remove_all("zarrs/hvab_open_dup_headers");
+  auto dsRes = mdio::Dataset::Open(metadata, {first, second},
+                                   mdio::constants::kCreateClean);
+  ASSERT_FALSE(dsRes.status().ok())
+      << "Open must reject duplicate header variable names.";
+  std::filesystem::remove_all("zarrs/hvab_open_dup_headers");
+}
+
+// ============================================================================
+// C5 — created V3 headers: dtype-correct fill/config + physical children
+// ============================================================================
+
+/**
+ * @brief One row of the created-header matrix: the case name, creation
+ * dataType, dimension labels (empty for scalars) and the expected V3
+ * data_type document.
+ */
+struct CreatedHeaderCase {
+  std::string name;
+  std::string creation_dtype;
+  std::vector<std::string> labels;
+  nlohmann::json expected_data_type;
+  // Expected zarr.json "fill_value" (verified against zarr-python 3.1.3:
+  // fixed_length_utf32 -> "", raw_bytes -> base64 of length NUL bytes).
+  nlohmann::json expected_fill;
+};
+
+std::vector<CreatedHeaderCase> V3HeaderMatrix() {
+  const nlohmann::json utf32_fill = "";  // mdio-python U-kind parity
+  return {
+      {"u1_scalar",
+       "U1",
+       {},
+       {{"name", "fixed_length_utf32"},
+        {"configuration", {{"length_bytes", 4}}}},
+       utf32_fill},
+      {"u16_shaped",
+       "U16",
+       {"trace"},
+       {{"name", "fixed_length_utf32"},
+        {"configuration", {{"length_bytes", 64}}}},
+       utf32_fill},
+      {"u40_scalar",
+       "U40",
+       {},
+       {{"name", "fixed_length_utf32"},
+        {"configuration", {{"length_bytes", 160}}}},
+       utf32_fill},
+      {"u40_shaped",
+       "U40",
+       {"trace"},
+       {{"name", "fixed_length_utf32"},
+        {"configuration", {{"length_bytes", 160}}}},
+       utf32_fill},
+      {"u80_shaped",
+       "U80",
+       {"trace"},
+       {{"name", "fixed_length_utf32"},
+        {"configuration", {{"length_bytes", 320}}}},
+       utf32_fill},
+      {"v240_scalar",
+       "V240",
+       {},
+       {{"name", "raw_bytes"}, {"configuration", {{"length_bytes", 240}}}},
+       // base64 of 240 NUL bytes (zarr-python's byte-string fill form).
+       encode_base64(std::string(240, '\0'))},
+  };
+}
+
+/**
+ * @brief Builds a creation spec with one header variable per matrix case,
+ * resolving every shaped case's "trace" label from the root catalog.
+ */
+nlohmann::json HeaderMatrixSpec(const std::vector<CreatedHeaderCase>& cases) {
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_reader_matrix",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [],
+    "dimensions": [{"name": "trace", "size": 4}]
+  })");
+  for (const auto& c : cases) {
+    spec["headerVariables"].push_back(
+        {{"name", c.name},
+         {"dataType", c.creation_dtype},
+         {"dimensions", c.labels},
+         {"metadata",
+          {{"attributes",
+            {{"longName", "matrix " + c.name}, {"jobId", 42}}}}}});
+  }
+  // Scalars declare no standalone labels; drop the catalog when no case
+  // needs it so the omitempty path is exercised too.
+  bool any_shaped = false;
+  for (const auto& c : cases) {
+    if (!c.labels.empty()) {
+      any_shaped = true;
+    }
+  }
+  if (!any_shaped) {
+    spec.erase("dimensions");
+  }
+  return spec;
+}
+
+nlohmann::json ReadJsonFile(const std::string& path) {
+  std::ifstream in(path);
+  if (!in.good()) {
+    return nlohmann::json();
+  }
+  nlohmann::json parsed;
+  in >> parsed;
+  return parsed;
+}
+
+TEST(CreatedHeaderV3, MatrixCreatesDtypeCorrectPhysicalChildren) {
+  const std::string base_path = "zarrs/hvab_reader_matrix/v3";
+  std::filesystem::remove_all(base_path);
+  const auto cases = V3HeaderMatrix();
+  nlohmann::json spec = HeaderMatrixSpec(cases);
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), cases.size());
+
+  for (const auto& c : cases) {
+    const std::string child_path = base_path + "/" + c.name + "/zarr.json";
+    ASSERT_TRUE(std::filesystem::exists(child_path)) << child_path;
+    const nlohmann::json meta = ReadJsonFile(child_path);
+    ASSERT_FALSE(meta.is_null()) << child_path;
+
+    // The dtype mapping: V240 -> raw_bytes with the 240-byte configuration.
+    EXPECT_EQ(meta.at("data_type"), c.expected_data_type) << c.name;
+    // The fill is dtype-correct and never null for these families.
+    EXPECT_EQ(meta.at("fill_value"), c.expected_fill) << c.name;
+    EXPECT_FALSE(meta.at("fill_value").is_null()) << c.name;
+    // Structural conventions: dimension_names only for shaped headers.
+    if (c.labels.empty()) {
+      EXPECT_FALSE(meta.contains("dimension_names")) << c.name;
+    } else {
+      EXPECT_EQ(meta.at("dimension_names"), c.labels) << c.name;
+    }
+    // User attributes survive verbatim (no invented keys).
+    EXPECT_EQ(meta.at("attributes").at("jobId"), 42) << c.name;
+    EXPECT_EQ(meta.at("attributes").at("longName"), "matrix " + c.name)
+        << c.name;
+  }
+
+  // The root group metadata exists and carries the group node type.
+  const nlohmann::json root = ReadJsonFile(base_path + "/zarr.json");
+  ASSERT_EQ(root.at("node_type"), "group");
+
+  // Leave the store in place for the real-reader matrix when the wave gate
+  // asks for it (HVAB_KEEP_STORE=1); otherwise clean up.
+  if (std::getenv("HVAB_KEEP_STORE") == nullptr) {
+    std::filesystem::remove_all(base_path);
+  }
+}
+
+TEST(CreatedHeaderV3, MatrixRoundTripsThroughCreationJson) {
+  const std::string base_path = "zarrs/hvab_reader_matrix/v3_roundtrip";
+  std::filesystem::remove_all(base_path);
+  const auto cases = V3HeaderMatrix();
+  nlohmann::json spec = HeaderMatrixSpec(cases);
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+
+  auto jsonRes = dsRes.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  // Re-create from the serialized form and verify the logical schema.
+  const std::string copy_path = base_path + "_copy";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV3,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copy = copyRes.value();
+    ASSERT_EQ(copy.header_variables.get_iterable_accessor().size(),
+              cases.size());
+    for (const auto& c : cases) {
+      auto header = copy.header_variables.at(c.name);
+      ASSERT_TRUE(header.status().ok()) << c.name;
+      EXPECT_EQ(header.value().get_dtype_name(),
+                c.expected_data_type.at("name").get<std::string>())
+          << c.name;
+      EXPECT_EQ(header.value().rank(), c.labels.size()) << c.name;
+    }
+    auto copyJsonRes = copy.to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all(base_path);
+}
+
+// ============================================================================
+// C6 — created V2 headers: physical children + parity fill
+// ============================================================================
+
+/**
+ * @brief One row of the V2 created-header matrix.
+ */
+struct CreatedHeaderV2Case {
+  std::string name;
+  std::string creation_dtype;  // "U16" / "U40"
+  std::string v2_typestr;      // "<U16" / "<U40"
+  std::vector<std::string> labels;
+};
+
+std::vector<CreatedHeaderV2Case> V2HeaderMatrix() {
+  return {
+      {"u16_scalar", "U16", "<U16", {}},
+      {"u16_shaped", "U16", "<U16", {"trace"}},
+      {"u40_scalar", "U40", "<U40", {}},
+      {"u40_shaped", "U40", "<U40", {"trace"}},
+  };
+}
+
+TEST(CreatedHeaderV2, MatrixCreatesPhysicalChildrenAndConsolidatedEntries) {
+  const std::string base_path = "zarrs/hvab_reader_matrix/v2";
+  std::filesystem::remove_all(base_path);
+
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_reader_matrix_v2",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [],
+    "dimensions": [{"name": "trace", "size": 4}]
+  })");
+  const auto cases = V2HeaderMatrix();
+  for (const auto& c : cases) {
+    spec["headerVariables"].push_back(
+        {{"name", c.name},
+         {"dataType", c.creation_dtype},
+         {"dimensions", c.labels},
+         {"metadata", {{"attributes", {{"jobId", 43}}}}}});
+  }
+
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV2,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+  ASSERT_EQ(ds.header_variables.get_iterable_accessor().size(), cases.size());
+
+  // Root consolidated files exist.
+  ASSERT_TRUE(std::filesystem::exists(base_path + "/.zmetadata"));
+  ASSERT_TRUE(std::filesystem::exists(base_path + "/.zgroup"));
+  ASSERT_TRUE(std::filesystem::exists(base_path + "/.zattrs"));
+
+  const nlohmann::json zmetadata = ReadJsonFile(base_path + "/.zmetadata");
+  ASSERT_FALSE(zmetadata.is_null());
+
+  for (const auto& c : cases) {
+    // CPP-3: physical per-child files exist on disk, not only consolidated
+    // entries.
+    const std::string zarray_path = base_path + "/" + c.name + "/.zarray";
+    const std::string zattrs_path = base_path + "/" + c.name + "/.zattrs";
+    ASSERT_TRUE(std::filesystem::exists(zarray_path)) << zarray_path;
+    ASSERT_TRUE(std::filesystem::exists(zattrs_path)) << zattrs_path;
+
+    const nlohmann::json zarray = ReadJsonFile(zarray_path);
+    ASSERT_FALSE(zarray.is_null()) << zarray_path;
+    EXPECT_EQ(zarray.at("dtype"), c.v2_typestr) << c.name;
+    // The set_fill_value rule set leaves the string families unmapped on
+    // V2, persisting the schema-legal null (the form xarray itself writes
+    // and reads back with the correct <Un dtype).
+    EXPECT_TRUE(zarray.at("fill_value").is_null()) << c.name;
+    EXPECT_EQ(zarray.at("shape"), c.labels.empty() ? nlohmann::json::array()
+                                                   : nlohmann::json::array({4}))
+        << c.name;
+
+    const nlohmann::json zattrs = ReadJsonFile(zattrs_path);
+    ASSERT_FALSE(zattrs.is_null()) << zattrs_path;
+    EXPECT_EQ(zattrs.at("jobId"), 43) << c.name;
+    // _ARRAY_DIMENSIONS only for shaped headers (scalar convention kept).
+    if (c.labels.empty()) {
+      EXPECT_FALSE(zattrs.contains("_ARRAY_DIMENSIONS")) << c.name;
+    } else {
+      EXPECT_EQ(zattrs.at("_ARRAY_DIMENSIONS"), c.labels) << c.name;
+    }
+
+    // The consolidated entries stay coherent with the physical files.
+    EXPECT_EQ(zmetadata.at("metadata").at(c.name + "/.zarray"), zarray)
+        << c.name;
+    EXPECT_EQ(zmetadata.at("metadata").at(c.name + "/.zattrs"), zattrs)
+        << c.name;
+  }
+
+  // Leave the store in place for the real-reader matrix when the wave gate
+  // asks for it (HVAB_KEEP_STORE=1); otherwise clean up.
+  if (std::getenv("HVAB_KEEP_STORE") == nullptr) {
+    std::filesystem::remove_all(base_path);
+  }
+}
+
+TEST(CreatedHeaderV2, ShapedOnlyStoreOpensInXarrayConvention) {
+  // xarray requires _ARRAY_DIMENSIONS on every array of a V2 store. The
+  // matrix store keeps the pinned scalar convention (no key), so this
+  // shaped-only store carries the xarray-compatible layout for the
+  // real-reader proof.
+  const std::string base_path = "zarrs/hvab_reader_matrix/v2_xarray_shaped";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_reader_matrix_v2_shaped",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "trace_header", "dataType": "U16",
+       "dimensions": ["trace"],
+       "metadata": {"attributes": {"jobId": 44}}}
+    ],
+    "dimensions": [{"name": "trace", "size": 4}]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV2,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  ASSERT_TRUE(std::filesystem::exists(base_path + "/trace_header/.zarray"));
+  ASSERT_TRUE(std::filesystem::exists(base_path + "/trace_header/.zattrs"));
+
+  if (std::getenv("HVAB_KEEP_STORE") == nullptr) {
+    std::filesystem::remove_all(base_path);
+  }
+}
+
+// ============================================================================
+// C8 — commit ownership and root decoupling
+// ============================================================================
+
+TEST(CommitOwnership, AllHeadersModifiedV3KeepsSingleWriterSemantics) {
+  // Every header modified: the commit must still rewrite the root group
+  // metadata (no json_variables[0] dependency) and land exactly the
+  // PublishMetadata attribute content in each child.
+  const std::string base_path = "zarrs/hvab_commit_all_modified_v3";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_commit_all_modified",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}},
+      {"name": "segy_trace_header", "dataType": "V240", "dimensions": [],
+       "metadata": {"attributes": {"traceMarker": "T01"}}}
+    ]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  // Modify BOTH headers.
+  for (const char* name : {"segy_file_header", "segy_trace_header"}) {
+    auto header = ds.header_variables.at(name);
+    ASSERT_TRUE(header.status().ok()) << header.status();
+    nlohmann::json attrs = header.value().GetAttributes();
+    attrs["attributes"]["cppMarker"] = "modified";
+    ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+  }
+
+  auto commit = ds.CommitMetadata();
+  ASSERT_TRUE(commit.status().ok()) << commit.status();
+
+  // Each child carries exactly the PublishMetadata content.
+  for (const char* name : {"segy_file_header", "segy_trace_header"}) {
+    const nlohmann::json meta =
+        ReadJsonFile(base_path + "/" + name + "/zarr.json");
+    ASSERT_FALSE(meta.is_null()) << name;
+    EXPECT_EQ(meta.at("attributes").at("cppMarker"), "modified") << name;
+  }
+  // The root group metadata still exists after the commit.
+  const nlohmann::json root = ReadJsonFile(base_path + "/zarr.json");
+  ASSERT_EQ(root.at("node_type"), "group");
+
+  // Reopen and verify the modifications are visible.
+  auto reopened = mdio::Dataset::Open(base_path, mdio::constants::kOpen);
+  ASSERT_TRUE(reopened.status().ok()) << reopened.status();
+  EXPECT_EQ(reopened.value()
+                .header_variables.at("segy_file_header")
+                .value()
+                .GetAttributes()["attributes"]["cppMarker"],
+            "modified");
+
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CommitOwnership, UnmodifiedHeadersAreNotChurned) {
+  // Committing one modified header of two leaves the unmodified child's
+  // on-disk metadata byte-identical.
+  const std::string base_path = "zarrs/hvab_commit_unmodified_v3";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_commit_unmodified",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}},
+      {"name": "segy_trace_header", "dataType": "U16", "dimensions": [],
+       "metadata": {"attributes": {"traceMarker": "T01"}}}
+    ]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  const nlohmann::json untouched_before =
+      ReadJsonFile(base_path + "/segy_trace_header/zarr.json");
+  ASSERT_FALSE(untouched_before.is_null());
+
+  auto header = ds.header_variables.at("segy_file_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  nlohmann::json attrs = header.value().GetAttributes();
+  attrs["attributes"]["cppMarker"] = "modified";
+  ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+
+  auto commit = ds.CommitMetadata();
+  ASSERT_TRUE(commit.status().ok()) << commit.status();
+
+  const nlohmann::json untouched_after =
+      ReadJsonFile(base_path + "/segy_trace_header/zarr.json");
+  EXPECT_EQ(untouched_after, untouched_before)
+      << "An unmodified header's child metadata must not churn.";
+
+  const nlohmann::json modified =
+      ReadJsonFile(base_path + "/segy_file_header/zarr.json");
+  EXPECT_EQ(modified.at("attributes").at("cppMarker"), "modified");
+
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CommitOwnership, RootWriteFailurePropagatesToTheCaller) {
+  // A failing root metadata write must fail the commit (no silent success).
+  const std::string base_path = "zarrs/hvab_commit_root_failure_v3";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_commit_root_failure",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  auto header = ds.header_variables.at("segy_file_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  nlohmann::json attrs = header.value().GetAttributes();
+  attrs["attributes"]["cppMarker"] = "modified";
+  ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+
+  // Fault injection at an existing seam: replace the root zarr.json with a
+  // directory so the kvstore write fails.
+  ASSERT_TRUE(std::filesystem::remove(base_path + "/zarr.json"));
+  ASSERT_TRUE(std::filesystem::create_directory(base_path + "/zarr.json"));
+
+  auto commit = ds.CommitMetadata();
+  EXPECT_FALSE(commit.status().ok())
+      << "A root metadata write failure must propagate to the caller.";
+
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CreateOwnership, RootWriteFailurePropagatesToTheCaller) {
+  // The create path writes the root metadata through the same WaitAllFuture
+  // the commit path uses: a failing root write must fail the Open future
+  // instead of resolving a Dataset over a store whose creation did not
+  // happen (spec A5 / edge 13, create side).
+  const std::string base_path = "zarrs/hvab_create_root_failure_v3";
+  std::filesystem::remove_all(base_path);
+  ASSERT_TRUE(std::filesystem::create_directory(base_path));
+  // Fault injection at the same seam as the commit test: the root zarr.json
+  // path is a directory, so the kvstore write of the group metadata fails.
+  ASSERT_TRUE(std::filesystem::create_directory(base_path + "/zarr.json"));
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_create_root_failure",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto created =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A create-path root metadata write failure must propagate to the "
+         "caller instead of resolving a Dataset.";
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CreateOwnership, RootWriteFailurePropagatesToTheCallerV2) {
+  // V2 fault: the consolidated .zmetadata write is the root write of the
+  // create path; it must fail the Open future like the V3 root write does
+  // (the error propagation lives in the shared Open continuation).
+  const std::string base_path = "zarrs/hvab_create_root_failure_v2";
+  std::filesystem::remove_all(base_path);
+  ASSERT_TRUE(std::filesystem::create_directory(base_path));
+  ASSERT_TRUE(std::filesystem::create_directory(base_path + "/.zmetadata"));
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_create_root_failure_v2",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto created =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV2,
+                               mdio::constants::kCreateClean);
+  EXPECT_FALSE(created.status().ok())
+      << "A create-path consolidated metadata write failure must propagate "
+         "to the caller instead of resolving a Dataset.";
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(CommitOwnership, ChildWriteFailurePropagatesToTheCaller) {
+  // A missing child zarr.json makes PublishMetadata fail; the commit must
+  // surface that failure instead of reporting success.
+  const std::string base_path = "zarrs/hvab_commit_child_failure_v3";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_commit_child_failure",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto ds = dsRes.value();
+
+  auto header = ds.header_variables.at("segy_file_header");
+  ASSERT_TRUE(header.status().ok()) << header.status();
+  nlohmann::json attrs = header.value().GetAttributes();
+  attrs["attributes"]["cppMarker"] = "modified";
+  ASSERT_TRUE(header.value().UpdateAttributes(attrs).ok());
+
+  // Fault injection at an existing seam: delete the child the commit must
+  // read-modify-write.
+  ASSERT_TRUE(
+      std::filesystem::remove(base_path + "/segy_file_header/zarr.json"));
+
+  auto commit = ds.CommitMetadata();
+  EXPECT_FALSE(commit.status().ok())
+      << "A child metadata write failure must propagate to the caller.";
+
+  std::filesystem::remove_all(base_path);
+}
+
+// ============================================================================
+// C9 — to_json root dimensions
+// ============================================================================
+
+TEST(ToJsonRootDimensions, StandaloneLabelsAreEmittedWithSizes) {
+  // A shaped header-only dataset serializes the root "dimensions" catalog
+  // with exactly the standalone declarations the headers need.
+  const std::string base_path = "zarrs/hvab_to_json_root_dims";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_to_json_root_dims",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U40",
+       "dimensions": ["trace", "channel"],
+       "metadata": {"attributes": {"jobId": 7}}}
+    ],
+    "dimensions": [{"name": "trace", "size": 8},
+                   {"name": "channel", "size": 3}]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+
+  auto jsonRes = dsRes.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json creation_json = jsonRes.value();
+
+  ASSERT_TRUE(creation_json.contains("dimensions"));
+  EXPECT_EQ(creation_json.at("dimensions"),
+            nlohmann::json::array({
+                {{"name", "trace"}, {"size", 8}},
+                {{"name", "channel"}, {"size", 3}},
+            }));
+
+  // Round-trip: the serialized form re-creates the same logical schema.
+  const std::string copy_path = base_path + "_copy";
+  std::filesystem::remove_all(copy_path);
+  {
+    auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                            mdio::zarr::ZarrVersion::kV3,
+                                            mdio::constants::kCreateClean);
+    ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+    auto copyJsonRes = copyRes.value().to_json();
+    ASSERT_TRUE(copyJsonRes.status().ok()) << copyJsonRes.status();
+    EXPECT_EQ(copyJsonRes.value(), creation_json);
+  }
+  std::filesystem::remove_all(copy_path);
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(ToJsonRootDimensions, HeaderFreeOutputHasNoDimensionsKey) {
+  // Datasets without header variables keep the exact pre-change output
+  // shape: no "dimensions" key at all.
+  auto json_vars = GetToyExample();
+  auto datasetRes = mdio::Dataset::from_json(
+      json_vars, "zarrs/hvab_to_json_header_free", mdio::zarr::ZarrVersion::kV3,
+      mdio::constants::kCreateClean);
+  ASSERT_TRUE(datasetRes.status().ok()) << datasetRes.status();
+  auto jsonRes = datasetRes.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  EXPECT_FALSE(jsonRes.value().contains("dimensions"));
+  EXPECT_FALSE(jsonRes.value().contains("headerVariables"));
+  std::filesystem::remove_all("zarrs/hvab_to_json_header_free");
+}
+
+TEST(ToJsonRootDimensions, ScalarHeaderOnlyOmitsTheCatalog) {
+  // Scalar headers carry no dimension entries; when nothing needs
+  // declaration the key is omitted (never null or []).
+  const std::string base_path = "zarrs/hvab_to_json_scalar_only";
+  std::filesystem::remove_all(base_path);
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_to_json_scalar_only",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [],
+    "headerVariables": [
+      {"name": "segy_file_header", "dataType": "U40", "dimensions": [],
+       "metadata": {"attributes": {"textHeader": "C01"}}}
+    ]
+  })");
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto jsonRes = dsRes.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  EXPECT_FALSE(jsonRes.value().contains("dimensions"));
+  ASSERT_EQ(jsonRes.value().at("headerVariables").size(), 1);
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(ToJsonRootDimensions, VariableDeclaredLabelsAreNotDuplicated) {
+  // A header label that ordinary variables already declare in object form
+  // must NOT appear in the root catalog.
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_to_json_shared_label",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {"name": "image", "dataType": "float32",
+       "dimensions": [{"name": "inline", "size": 4}]},
+      {"name": "inline", "dataType": "uint32",
+       "dimensions": [{"name": "inline", "size": 4}]}
+    ],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U16",
+       "dimensions": ["inline"]}
+    ]
+  })");
+  const std::string base_path = "zarrs/hvab_to_json_shared_label";
+  std::filesystem::remove_all(base_path);
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+  auto jsonRes = dsRes.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  // "inline" is object-representable in variables: no root catalog needed.
+  EXPECT_FALSE(jsonRes.value().contains("dimensions"));
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(ToJsonRootDimensions, ConflictingHeaderShapesShareLabelFails) {
+  // Two shaped headers may share a standalone label only when their shapes
+  // agree. The root catalog emits ONE size per label, so a conflict would
+  // silently reshape the second header on re-creation (from_json resolves
+  // both from the catalog map) -- to_json must reject it instead.
+  const nlohmann::json metadata = {
+      {"name", "hvab_conflicting_shapes"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  const nlohmann::json header_small = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_conflicting_shapes/a"},
+    "_mdio_array_metadata": {
+      "shape": [2],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  const nlohmann::json header_large = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_conflicting_shapes/b"},
+    "_mdio_array_metadata": {
+      "shape": [3],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C02"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_conflicting_shapes");
+  auto ds = mdio::Dataset::Open(metadata, {header_small, header_large},
+                                mdio::constants::kOpen);
+  ASSERT_TRUE(ds.status().ok()) << ds.status();
+  auto jsonRes = ds.value().to_json();
+  EXPECT_FALSE(jsonRes.status().ok())
+      << "to_json must not launder conflicting header shapes into one root "
+         "size.";
+  if (!jsonRes.status().ok()) {
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("trace"));
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("2"));
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("3"));
+  }
+  std::filesystem::remove_all("zarrs/hvab_conflicting_shapes");
+}
+
+TEST(ToJsonRootDimensions, HeaderShapeConflictingWithVariableSizeFails) {
+  // A header label that an ordinary variable declares in object form is
+  // only catalog-free while the sizes agree; a disagreeing header shape
+  // would be silently reshaped to the variable's size on re-creation. The
+  // conflicting store is foreign by construction: creation rejects the
+  // conflict, so the test edits the on-disk header shape after a
+  // legitimate create and reopens (Open does not cross-check header
+  // shapes).
+  nlohmann::json spec = nlohmann::json::parse(R"({
+    "metadata": {
+      "name": "hvab_conflicting_variable_size",
+      "apiVersion": "1.0.0",
+      "createdOn": "2023-12-12T15:02:06.413469-06:00"
+    },
+    "variables": [
+      {"name": "image", "dataType": "float32",
+       "dimensions": [{"name": "inline", "size": 4}]},
+      {"name": "inline", "dataType": "uint32",
+       "dimensions": [{"name": "inline", "size": 4}]}
+    ],
+    "headerVariables": [
+      {"name": "segy_trace_header", "dataType": "U16",
+       "dimensions": ["inline"]}
+    ]
+  })");
+  const std::string base_path = "zarrs/hvab_conflicting_variable_size";
+  std::filesystem::remove_all(base_path);
+  auto dsRes =
+      mdio::Dataset::from_json(spec, base_path, mdio::zarr::ZarrVersion::kV3,
+                               mdio::constants::kCreateClean);
+  ASSERT_TRUE(dsRes.status().ok()) << dsRes.status();
+
+  // Foreign-store fault: reshape the header child on disk.
+  const std::string child_path = base_path + "/segy_trace_header/zarr.json";
+  nlohmann::json child = ReadJsonFile(child_path);
+  ASSERT_FALSE(child.is_null()) << child_path;
+  ASSERT_EQ(child.at("shape"), nlohmann::json::array({4}));
+  child["shape"] = nlohmann::json::array({9});
+  {
+    std::ofstream child_file(child_path, std::ios::trunc);
+    ASSERT_TRUE(child_file.good());
+    child_file << child.dump(4);
+  }
+
+  auto reopened = mdio::Dataset::Open(base_path, mdio::constants::kOpen);
+  ASSERT_TRUE(reopened.status().ok()) << reopened.status();
+  auto jsonRes = reopened.value().to_json();
+  EXPECT_FALSE(jsonRes.status().ok())
+      << "to_json must not drop a header shape that disagrees with the "
+         "variable-declared size.";
+  if (!jsonRes.status().ok()) {
+    EXPECT_THAT(jsonRes.status().message(), testing::HasSubstr("inline"));
+  }
+  std::filesystem::remove_all(base_path);
+}
+
+TEST(ToJsonRootDimensions, SameSizeSharedLabelAcrossHeadersStillEmitsOneEntry) {
+  // The legitimate case: two headers sharing a label with the SAME size
+  // collapse into one root declaration and round-trip unchanged.
+  const nlohmann::json metadata = {
+      {"name", "hvab_same_size_shared"},
+      {"apiVersion", "1.0.0"},
+      {"createdOn", "2023-12-12T15:02:06.413469-06:00"}};
+  nlohmann::json header_small = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_same_size_shared/a"},
+    "_mdio_array_metadata": {
+      "shape": [8],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C01"}
+    }
+  })");
+  nlohmann::json header_large = nlohmann::json::parse(R"({
+    "_mdio_header_only": true,
+    "driver": "zarr3",
+    "kvstore": {"driver": "file", "path": "zarrs/hvab_same_size_shared/b"},
+    "_mdio_array_metadata": {
+      "shape": [8],
+      "dimension_names": ["trace"],
+      "data_type": {"name": "fixed_length_utf32",
+                    "configuration": {"length_bytes": 160}},
+      "attributes": {"textHeader": "C02"}
+    }
+  })");
+
+  std::filesystem::remove_all("zarrs/hvab_same_size_shared");
+  auto ds = mdio::Dataset::Open(metadata, {header_small, header_large},
+                                mdio::constants::kOpen);
+  ASSERT_TRUE(ds.status().ok()) << ds.status();
+  auto jsonRes = ds.value().to_json();
+  ASSERT_TRUE(jsonRes.status().ok()) << jsonRes.status();
+  nlohmann::json expected_dims = nlohmann::json::array();
+  expected_dims.push_back(nlohmann::json{{"name", "trace"}, {"size", 8}});
+  EXPECT_EQ(jsonRes.value().at("dimensions"), expected_dims);
+  // Round-trip: both headers keep their shared-label shape.
+  const std::string copy_path = "zarrs/hvab_same_size_shared_copy";
+  std::filesystem::remove_all(copy_path);
+  nlohmann::json creation_json = jsonRes.value();
+  auto copyRes = mdio::Dataset::from_json(creation_json, copy_path,
+                                          mdio::zarr::ZarrVersion::kV3,
+                                          mdio::constants::kCreateClean);
+  ASSERT_TRUE(copyRes.status().ok()) << copyRes.status();
+  auto copy_json = copyRes.value().to_json();
+  ASSERT_TRUE(copy_json.status().ok()) << copy_json.status();
+  EXPECT_EQ(copy_json.value(), creation_json);
+  std::filesystem::remove_all(copy_path);
 }
 
 }  // namespace

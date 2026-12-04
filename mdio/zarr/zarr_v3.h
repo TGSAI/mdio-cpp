@@ -363,11 +363,100 @@ inline tensorstore::Result<nlohmann::json> BuildHeaderOnlyArrayMetadata(
   return array_metadata;
 }
 
+namespace internal {
+
+/**
+ * @brief Writes V3 metadata under a pre-resolved store location.
+ *
+ * Writes the root group zarr.json and, for every header-only spec, the
+ * child's zarr.json (metadata-only arrays are never opened through
+ * TensorStore, so TensorStore cannot write them). Ordinary children are
+ * written by TensorStore itself. An empty spec vector is legal here: the
+ * root group metadata is still persisted, which is what the commit path
+ * needs once it stops routing through json_variables[0].
+ *
+ * @param location The resolved kvstore location of the DATASET root.
+ * @param dataset_metadata The metadata for the dataset.
+ * @param json_variables The JSON variables (may be empty).
+ * @param context Optional TensorStore context for credentials/configuration.
+ * @return An `mdio::Future<void>` representing the asynchronous write.
+ */
+inline Future<void> WriteMetadataAtLocation(
+    const KvStoreLocation& location, const ::nlohmann::json& dataset_metadata,
+    const std::vector<::nlohmann::json>& json_variables,
+    tensorstore::Context context = tensorstore::Context::Default()) {
+  nlohmann::json kvstore = nlohmann::json::object();
+  kvstore["driver"] = location.driver;
+  kvstore["path"] = location.path;
+  if (location.driver == "gcs" || location.driver == "s3") {
+    kvstore["bucket"] = location.bucket;
+  }
+
+  auto kvs_future = tensorstore::kvstore::Open(kvstore, context);
+
+  // Create root metadata (variables are discovered via directory listing,
+  // not stored in zarr.json)
+  auto root_metadata = CreateGroupMetadata(dataset_metadata);
+
+  auto root_future = tensorstore::MapFutureValue(
+      tensorstore::InlineExecutor{},
+      [root_metadata](const tensorstore::KvStore& kvs) {
+        return tensorstore::kvstore::Write(kvs, "zarr.json",
+                                           absl::Cord(root_metadata.dump(4)));
+      },
+      kvs_future);
+
+  // Collect all write futures
+  std::vector<tensorstore::AnyFuture> write_futures;
+  write_futures.push_back(root_future);
+
+  // TensorStore writes numeric arrays, but metadata-only arrays are never
+  // opened through TensorStore. Persist their child zarr.json files
+  // explicitly. Modified headers are excluded by the caller (commit path);
+  // unmodified header children are rewritten idempotently.
+  for (const auto& json : json_variables) {
+    const nlohmann::json& header_flag = json.contains("_mdio_header_only")
+                                            ? json["_mdio_header_only"]
+                                            : nlohmann::json(nullptr);
+    if (!header_flag.is_boolean() || !header_flag.get<bool>()) {
+      continue;
+    }
+
+    auto array_metadata = BuildHeaderOnlyArrayMetadata(json);
+    if (!array_metadata.ok()) {
+      return array_metadata.status();
+    }
+
+    std::string path = json["kvstore"]["path"].get<std::string>();
+    std::vector<std::string> path_parts = absl::StrSplit(path, '/');
+    std::string var_name = path_parts.back();
+    std::string zarr_json_key = var_name + "/zarr.json";
+
+    auto header_future = tensorstore::MapFutureValue(
+        tensorstore::InlineExecutor{},
+        [array_metadata = array_metadata.value(),
+         zarr_json_key](const tensorstore::KvStore& kvs) {
+          return tensorstore::kvstore::Write(
+              kvs, zarr_json_key, absl::Cord(array_metadata.dump(4)));
+        },
+        kvs_future);
+    write_futures.push_back(header_future);
+  }
+
+  return tensorstore::WaitAllFuture(write_futures);
+}
+
+}  // namespace internal
+
 /**
  * @brief Writes metadata for a Zarr V3 dataset (NO consolidated metadata).
  *
  * For Zarr V3, we write individual zarr.json files for each array and the
  * group. Consolidated metadata is NOT supported for Zarr V3.
+ *
+ * The version and base store are derived from json_variables[0]; the
+ * explicit-location overload (WriteMetadataAtLocation) is the decoupled
+ * form used when no leading variable spec exists.
  *
  * @param dataset_metadata The metadata for the dataset.
  * @param json_variables The JSON variables.
@@ -394,62 +483,14 @@ inline Future<void> WriteMetadata(
     basePath.push_back('/');
   }
 
-  nlohmann::json kvstore = nlohmann::json::object();
-  kvstore["driver"] = driver;
-  kvstore["path"] = basePath;
-
+  std::string bucket;
   if (driver == "gcs" || driver == "s3") {
-    kvstore["bucket"] =
-        json_variables[0]["kvstore"]["bucket"].get<std::string>();
+    bucket = json_variables[0]["kvstore"]["bucket"].get<std::string>();
   }
 
-  auto kvs_future = tensorstore::kvstore::Open(kvstore, context);
-
-  // Create root metadata (variables are discovered via directory listing,
-  // not stored in zarr.json)
-  auto root_metadata = CreateGroupMetadata(dataset_metadata);
-
-  auto root_future = tensorstore::MapFutureValue(
-      tensorstore::InlineExecutor{},
-      [root_metadata](const tensorstore::KvStore& kvs) {
-        return tensorstore::kvstore::Write(kvs, "zarr.json",
-                                           absl::Cord(root_metadata.dump(4)));
-      },
-      kvs_future);
-
-  // Collect all write futures
-  std::vector<tensorstore::AnyFuture> write_futures;
-  write_futures.push_back(root_future);
-
-  // TensorStore writes numeric arrays, but metadata-only arrays are never
-  // opened through TensorStore. Persist their child zarr.json files explicitly.
-  for (const auto& json : json_variables) {
-    if (!GetJsonValue(json, "_mdio_header_only", false).get<bool>()) {
-      continue;
-    }
-
-    auto array_metadata = BuildHeaderOnlyArrayMetadata(json);
-    if (!array_metadata.ok()) {
-      return array_metadata.status();
-    }
-
-    std::string path = json["kvstore"]["path"].get<std::string>();
-    std::vector<std::string> path_parts = absl::StrSplit(path, '/');
-    std::string var_name = path_parts.back();
-    std::string zarr_json_key = var_name + "/zarr.json";
-
-    auto header_future = tensorstore::MapFutureValue(
-        tensorstore::InlineExecutor{},
-        [array_metadata = array_metadata.value(),
-         zarr_json_key](const tensorstore::KvStore& kvs) {
-          return tensorstore::kvstore::Write(
-              kvs, zarr_json_key, absl::Cord(array_metadata.dump(4)));
-        },
-        kvs_future);
-    write_futures.push_back(header_future);
-  }
-
-  return tensorstore::WaitAllFuture(write_futures);
+  return internal::WriteMetadataAtLocation(
+      KvStoreLocation{driver, bucket, basePath}, dataset_metadata,
+      json_variables, context);
 }
 
 // ============================================================================

@@ -81,6 +81,44 @@ inline Future<void> WriteDatasetMetadata(
 }
 
 /**
+ * @brief Writes dataset metadata at an explicitly given store base.
+ *
+ * This is the decoupled form of WriteDatasetMetadata: the version and the
+ * store location come from the caller instead of json_variables[0], so a
+ * commit whose every variable is a modified header (empty spec vector)
+ * still rewrites the root metadata. An empty spec vector is legal: only the
+ * root group metadata is persisted.
+ *
+ * @param version The Zarr version to use.
+ * @param store_base The dataset root path (local path or gs:// / s3:// URI).
+ * @param dataset_metadata The metadata for the dataset.
+ * @param json_variables The JSON variables (may be empty).
+ * @param context Optional TensorStore context for credentials/configuration.
+ * @return An `mdio::Future<void>` representing the asynchronous write.
+ */
+inline Future<void> WriteDatasetMetadata(
+    ZarrVersion version, const std::string& store_base,
+    const ::nlohmann::json& dataset_metadata,
+    const std::vector<::nlohmann::json>& json_variables,
+    tensorstore::Context context = tensorstore::Context::Default()) {
+  auto location_result = ResolveKvStoreLocation(store_base);
+  if (!location_result.ok()) {
+    auto pair = tensorstore::PromiseFuturePair<void>::Make();
+    pair.promise.SetResult(location_result.status());
+    return pair.future;
+  }
+  switch (version) {
+    case ZarrVersion::kV3:
+      return v3::internal::WriteMetadataAtLocation(
+          location_result.value(), dataset_metadata, json_variables, context);
+    case ZarrVersion::kV2:
+    default:
+      return v2::WriteConsolidatedMetadataAtLocation(
+          location_result.value(), dataset_metadata, json_variables, context);
+  }
+}
+
+/**
  * @brief Reads dataset metadata using the appropriate format for the version.
  *
  * For V2, this reads from consolidated metadata (.zmetadata).
@@ -208,6 +246,10 @@ inline bool IsStructuredDType(ZarrVersion version,
  */
 inline bool IsV3Spec(const nlohmann::json& json_spec) {
   if (json_spec.contains("driver")) {
+    // Type-safe: a corrupt non-string driver must not throw.
+    if (!json_spec["driver"].is_string()) {
+      return false;
+    }
     std::string driver = json_spec["driver"].get<std::string>();
     return driver == "zarr3";
   }
