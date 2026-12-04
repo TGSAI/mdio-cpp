@@ -49,12 +49,15 @@ target_include_directories(mdio INTERFACE
 )
 
 # Link dependencies
-# Note: the INTERFACE target intentionally declares no absl::log link: the
-# exported mdioTargets set cannot reference absl targets (they are not in any
-# export set), and installed consumers already receive Abseil through their
-# tensorstore dependency. Targets that compile mdio headers and link its
-# symbols must add absl::log themselves if they use it (see dataset_test
-# below; the tests use absl::scoped_mock_log).
+# NOTE: Abseil libraries (e.g. absl::log used by dataset.h) are provided
+# transitively through EXT_TENSORSTORE::tensorstore, matching the existing
+# convention for absl/strings usage in dataset_factory.h. The INTERFACE
+# target declares no explicit absl::log link: the exported mdioTargets set
+# cannot reference absl targets (they are not in any export set), and
+# installed consumers already receive Abseil through their tensorstore
+# dependency. Targets that compile mdio headers and link its symbols must
+# add absl::log themselves if they use it (see dataset_test below; the
+# tests use absl::scoped_mock_log).
 target_link_libraries(mdio INTERFACE
   EXT_TENSORSTORE::tensorstore
   nlohmann_json_schema_validator::nlohmann_json_schema_validator
@@ -297,7 +300,7 @@ mdio_cc_test(
   SRCS
     dataset_test.cc
   COPTS
-    ${mdio_DEFAULT_COPTS} 
+    ${mdio_DEFAULT_COPTS}
   LINKOPTS
     ${mdio_DEFAULT_LINKOPTS}
   DEPS
@@ -314,6 +317,9 @@ mdio_cc_test(
     tensorstore::util_status_testutil
     nlohmann_json_schema_validator
     absl::log
+    absl::log_initialize
+    absl::log_sink
+    absl::log_internal_log_sink_set
     absl::scoped_mock_log
 )
 
